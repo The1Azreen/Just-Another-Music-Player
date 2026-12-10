@@ -117,7 +117,17 @@ and applies everywhere the current line is shown; **Reset** puts it back in sync
 
 ## Getting started
 
-JAMP is built from source with a recent stable [Rust toolchain](https://rustup.rs/):
+### Download (Windows)
+
+Grab the latest `JAMP-vX.Y.Z-portable.exe` from the
+[Releases page](https://github.com/The1Azreen/Just-Another-Music-Player/releases/latest) and run
+it. There's no installer and nothing else to install. It keeps its settings in a `jamp-data`
+folder next to itself (see [Portable mode](#portable-mode)). The zip has the same exe plus a short
+README, and `SHA256SUMS.txt` lets you verify the download.
+
+### Build from source
+
+JAMP is built with a recent stable [Rust toolchain](https://rustup.rs/):
 
 ```sh
 git clone https://github.com/The1Azreen/Just-Another-Music-Player.git
@@ -287,6 +297,23 @@ jamp [FILES/FOLDERS/PLAYLISTS...] [options]
 ```
 
 ## Development
+
+### Releasing
+
+Releases are built automatically by GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
+Bump `version` in `Cargo.toml`, commit, then push a matching tag:
+
+```sh
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The workflow runs the tests, builds the Windows exe and publishes a GitHub Release with the
+portable exe, a zip and SHA-256 checksums, plus notes generated from the commits. It refuses to
+publish if the tag doesn't match `Cargo.toml`. To check the pipeline without publishing, use
+**Actions › Release › Run workflow**; the files are attached to that run.
+
+### Tests
 
 Run the tests with `cargo test`. The tests that use the network or need sample audio are
 opt-in:

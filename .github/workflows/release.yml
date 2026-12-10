@@ -1,0 +1,85 @@
+# Builds the Windows portable exe and publishes it as a GitHub Release.
+#
+# Release: bump `version` in Cargo.toml, commit, then push a matching tag:
+#     git tag v0.2.0 && git push origin v0.2.0
+# Dry run: Actions > Release > "Run workflow" builds and packages without publishing
+# (the files are attached to the run as an artifact).
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # to create the release
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: rustup update stable && rustup default stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-cargo-${{ hashFiles('Cargo.lock') }}
+
+      - name: Check the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} doesn't match the version in Cargo.toml ($version)"
+          }
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev-" + "${{ github.sha }}".Substring(0, 7) }
+          New-Item -ItemType Directory -Force dist/JAMP | Out-Null
+          Copy-Item target/release/jamp.exe dist/JAMP/portable.exe
+          Copy-Item packaging/README.txt dist/JAMP/README.txt
+          Compress-Archive -Path dist/JAMP -DestinationPath "dist/JAMP-$name-windows-portable.zip"
+          # The name contains "portable", so this exe keeps its settings next to itself too.
+          Copy-Item target/release/jamp.exe "dist/JAMP-$name-portable.exe"
+          $sums = Get-ChildItem dist -File | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          }
+          $sums | Set-Content dist/SHA256SUMS.txt
+          "ASSET_NAME=$name" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JAMP-${{ env.ASSET_NAME }}
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/SHA256SUMS.txt
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" `
+            "dist/JAMP-${{ env.ASSET_NAME }}-portable.exe" `
+            "dist/JAMP-${{ env.ASSET_NAME }}-windows-portable.zip" `
+            dist/SHA256SUMS.txt `
+            --title "JAMP ${{ github.ref_name }}" `
+            --generate-notes
