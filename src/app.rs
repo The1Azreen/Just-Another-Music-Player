@@ -155,6 +155,13 @@ pub struct App {
     /// Start playing the first track the next scan batch delivers.
     autoplay_pending: bool,
     history: Vec<usize>,
+    /// "Play next" / "Add to queue": these play before the normal order, front first.
+    queue: Vec<usize>,
+    /// Column the playlist was last sorted by, and whether ascending.
+    sort: Option<(SortKey, bool)>,
+    /// Row being dragged to a new position, and the gap it would drop into.
+    drag_row: Option<usize>,
+    drop_slot: Option<usize>,
     /// Shuffle: tracks not yet played this round, in the order they'll play.
     shuffle_queue: Vec<usize>,
     /// Shuffle: tracks stepped back over with Previous; Next returns to them first.
@@ -271,6 +278,10 @@ impl App {
             scan_found: 0,
             autoplay_pending: false,
             history: Vec::new(),
+            queue: Vec::new(),
+            sort: None,
+            drag_row: None,
+            drop_slot: None,
             shuffle_queue: Vec::new(),
             shuffle_forward: Vec::new(),
             shuffle_fresh: true,
@@ -370,6 +381,13 @@ impl App {
     }
 
     fn append(&mut self, files: Vec<PathBuf>) {
+        let mut seen: std::collections::HashSet<PathBuf> = self.playlist.iter().cloned().collect();
+        let before = files.len();
+        let files: Vec<PathBuf> = files.into_iter().filter(|f| seen.insert(f.clone())).collect();
+        if files.len() < before {
+            let n = before - files.len();
+            self.set_status(format!("Skipped {n} track{} already in the playlist", if n == 1 { "" } else { "s" }));
+        }
         for f in files {
             if is_cd_track(&f) {
                 self.lookup_disc_of(&f);
@@ -407,7 +425,7 @@ impl App {
         };
         self.selected = self.selected.filter(|s| *s < self.playlist.len());
         self.history.clear();
-        for list in [&mut self.shuffle_queue, &mut self.shuffle_forward] {
+        for list in [&mut self.shuffle_queue, &mut self.shuffle_forward, &mut self.queue] {
             list.retain(|&i| i != idx);
             for i in list.iter_mut() {
                 if *i > idx {
@@ -430,6 +448,7 @@ impl App {
         self.shuffle_queue.clear();
         self.shuffle_forward.clear();
         self.shuffle_fresh = true;
+        self.queue.clear();
         self.filter_dirty = true;
         self.replan();
     }
@@ -548,6 +567,10 @@ impl App {
         if n == 0 {
             return None;
         }
+        // Anything queued with "Play next" / "Add to queue" comes first, even over repeat-one.
+        if let Some(&i) = self.queue.first() {
+            return Some(i);
+        }
         if !manual && self.repeat == Repeat::One {
             return self.current.or(Some(0));
         }
@@ -592,8 +615,61 @@ impl App {
         replaygain::gain_db(&info, &self.replaygain)
     }
 
+    /// Rearranges the playlist (`order[new] = old`) and re-maps every stored position.
+    fn apply_order(&mut self, order: Vec<usize>) {
+        debug_assert_eq!(order.len(), self.playlist.len());
+        let new_of = inverse(&order);
+        self.playlist = order.iter().map(|&old| self.playlist[old].clone()).collect();
+        let remap = |i: &mut usize| *i = new_of[*i];
+        self.current.iter_mut().for_each(remap);
+        self.selected.iter_mut().for_each(remap);
+        for list in [&mut self.history, &mut self.shuffle_queue, &mut self.shuffle_forward, &mut self.queue] {
+            list.iter_mut().for_each(remap);
+        }
+        self.filter_dirty = true;
+        self.replan(); // in normal order the next track may have changed
+    }
+
+    /// Moves a track so it lands before what's currently at `slot` (`slot == len` = the end).
+    fn move_track(&mut self, from: usize, slot: usize) {
+        let Some(order) = moved_order(self.playlist.len(), from, slot) else { return };
+        self.sort = None; // a hand-made order
+        self.apply_order(order);
+    }
+
+    /// Sorts the playlist by a column; sorting by the same column again reverses it.
+    fn sort_by(&mut self, key: SortKey) {
+        let ascending = !matches!(self.sort, Some((k, true)) if k == key);
+        let empty = TrackMeta::default();
+        let mut order: Vec<usize> = (0..self.playlist.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (ma, mb) = (self.meta_of(a).unwrap_or(&empty), self.meta_of(b).unwrap_or(&empty));
+            let path = |i: usize| self.playlist[i].to_string_lossy().to_lowercase();
+            let track = |m: &TrackMeta| m.track_no.unwrap_or(0);
+            let ord = match key {
+                SortKey::Path => natural_cmp(&path(a), &path(b)),
+                SortKey::Title => natural_cmp(&ma.title, &mb.title).then_with(|| natural_cmp(&ma.artist, &mb.artist)),
+                SortKey::Artist => natural_cmp(&ma.artist, &mb.artist)
+                    .then_with(|| natural_cmp(&ma.album, &mb.album))
+                    .then_with(|| track(ma).cmp(&track(mb)))
+                    .then_with(|| natural_cmp(&ma.title, &mb.title)),
+                SortKey::Album => natural_cmp(&ma.album, &mb.album)
+                    .then_with(|| track(ma).cmp(&track(mb)))
+                    .then_with(|| natural_cmp(&ma.title, &mb.title)),
+                SortKey::Duration => ma.duration.unwrap_or(0.0).total_cmp(&mb.duration.unwrap_or(0.0)),
+            };
+            if ascending { ord } else { ord.reverse() }
+        });
+        self.apply_order(order);
+        self.sort = Some((key, ascending));
+        self.scroll_to_current = true;
+    }
+
     /// Marks a track as played for this shuffle round.
     fn consume(&mut self, idx: usize) {
+        if let Some(pos) = self.queue.iter().position(|&q| q == idx) {
+            self.queue.remove(pos);
+        }
         if self.shuffle_forward.last() == Some(&idx) {
             self.shuffle_forward.pop();
         }
@@ -1728,18 +1804,40 @@ impl App {
         }
 
         let width = ui.available_width();
-        let cols: &[(&str, f32)] = if compact {
-            &[("#", 0.1), ("Title", 0.72), ("Time", 0.18)]
+        let cols: &[(&str, f32, SortKey)] = if compact {
+            &[("#", 0.1, SortKey::Path), ("Title", 0.72, SortKey::Artist), ("Time", 0.18, SortKey::Duration)]
         } else {
-            &[("#", 0.06), ("Title", 0.34), ("Artist", 0.24), ("Album", 0.26), ("Codec", 0.1)]
+            &[
+                ("#", 0.06, SortKey::Path),
+                ("Title", 0.34, SortKey::Title),
+                ("Artist", 0.24, SortKey::Artist),
+                ("Album", 0.26, SortKey::Album),
+                ("Codec", 0.1, SortKey::Duration),
+            ]
         };
         let (hdr, _) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
         ui.painter().rect_filled(hdr, 0.0, PURPLE);
         let mut x = hdr.left();
-        for (name, frac) in cols {
-            ui.painter().text(Pos2::new(x + 4.0, hdr.center().y), Align2::LEFT_CENTER, *name, bold(14.0), YELLOW);
+        let mut sort_click = None;
+        for (name, frac, key) in cols {
+            let cell = Rect::from_min_size(Pos2::new(x, hdr.top()), Vec2::new(frac * width, ROW_H));
+            let r = ui.interact(cell, ui.id().with(("sort", *name)), Sense::click()).on_hover_text("Sort (click again to reverse)");
+            let arrow = match self.sort {
+                Some((k, asc)) if k == *key => if asc { " ▲" } else { " ▼" },
+                _ => "",
+            };
+            let col = if r.hovered() { TEAL } else { YELLOW };
+            ui.painter().text(Pos2::new(x + 4.0, hdr.center().y), Align2::LEFT_CENTER, format!("{name}{arrow}"), bold(14.0), col);
+            if r.clicked() {
+                sort_click = Some(*key);
+            }
             x += frac * width;
         }
+        if let Some(key) = sort_click {
+            self.sort_by(key);
+        }
+        // Dragging rows only makes sense on the whole list, not a search result.
+        let can_drag = self.filter.is_empty();
 
         let rows = self.filtered.clone();
         let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
@@ -1752,10 +1850,24 @@ impl App {
         }
         let mut acts = Vec::new();
         let mut remove = None;
+        let mut queue_edit: Option<QueueEdit> = None;
+        let dragging = self.drag_row.is_some();
+        let pointer = ui.input(|i| i.pointer.interact_pos());
         sa.show_rows(ui, ROW_H, rows.len(), |ui, range| {
             for vis in range {
                 let idx = rows[vis];
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
+                let sense = if can_drag { Sense::click_and_drag() } else { Sense::click() };
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), sense);
+                if can_drag && resp.drag_started() {
+                    self.drag_row = Some(idx);
+                }
+                // While dragging, the gap under the pointer is where the row will land.
+                if dragging {
+                    if let Some(pos) = pointer.filter(|p| p.y >= rect.top() && p.y < rect.bottom()) {
+                        let slot = if pos.y < rect.center().y { vis } else { vis + 1 };
+                        self.drop_slot = Some(slot);
+                    }
+                }
                 let p = ui.painter();
                 let playing = self.current == Some(idx);
                 let bg = if self.selected == Some(idx) {
@@ -1772,9 +1884,22 @@ impl App {
                     p.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0f32, MAGENTA), StrokeKind::Inside);
                     glow_rect(p, rect, 0.0, MAGENTA, 4.0);
                 }
+                if self.drag_row == Some(idx) {
+                    p.rect_filled(rect, 0.0, Color32::from_black_alpha(120)); // the row being moved
+                }
+                if dragging && self.drop_slot == Some(vis) {
+                    p.line_segment([rect.left_top(), rect.right_top()], Stroke::new(3.0f32, MAGENTA));
+                }
+                if dragging && self.drop_slot == Some(vis + 1) && vis + 1 == rows.len() {
+                    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(3.0f32, MAGENTA));
+                }
                 let fg = if playing { MAGENTA } else { YELLOW };
                 let m = self.meta_of(idx).cloned().unwrap_or_default();
-                let num = (idx + 1).to_string();
+                let queued = self.queue.iter().position(|&q| q == idx);
+                let num = match queued {
+                    Some(k) => format!("+{}", k + 1),
+                    None => (idx + 1).to_string(),
+                };
                 let time = m.duration.map(fmt_time).unwrap_or_default();
                 let cells: Vec<String> = if compact {
                     vec![num, m.display_title(), time]
@@ -1782,13 +1907,19 @@ impl App {
                     vec![num, m.title.clone(), m.artist.clone(), m.album.clone(), format!("{} {}", m.codec, time)]
                 };
                 let mut x = rect.left();
-                for (i, ((_, frac), text)) in cols.iter().zip(cells).enumerate() {
+                for (i, ((_, frac, _), text)) in cols.iter().zip(cells).enumerate() {
                     let cw = frac * width;
                     let cell = Rect::from_min_size(Pos2::new(x + 4.0, rect.top()), Vec2::new(cw - 8.0, ROW_H));
                     if i == 0 && playing {
                         skins::paint_icon(p, Rect::from_center_size(cell.left_center() + Vec2::new(6.0, 0.0), Vec2::splat(14.0)), if self.player.is_playing() { Icon::Play } else { Icon::Pause }, MAGENTA);
                     } else {
-                        let col = if i >= 2 && !playing { TEAL.gamma_multiply(0.9) } else { fg };
+                        let col = if i == 0 && queued.is_some() {
+                            MAGENTA
+                        } else if i >= 2 && !playing {
+                            TEAL.gamma_multiply(0.9)
+                        } else {
+                            fg
+                        };
                         let align = if compact && i == 2 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
                         let at = if align == Align2::RIGHT_CENTER { cell.right_center() } else { cell.left_center() };
                         p.with_clip_rect(cell).text(at, align, visual(&text), pixel(16.0), col);
@@ -1806,6 +1937,23 @@ impl App {
                         acts.push(Action::PlayIndex(idx));
                         ui.close_menu();
                     }
+                    if ui.button("Play next").clicked() {
+                        queue_edit = Some(QueueEdit::Next(idx));
+                        ui.close_menu();
+                    }
+                    if ui.button("Add to queue").clicked() {
+                        queue_edit = Some(QueueEdit::Add(idx));
+                        ui.close_menu();
+                    }
+                    if queued.is_some() && ui.button("Remove from queue").clicked() {
+                        queue_edit = Some(QueueEdit::Remove(idx));
+                        ui.close_menu();
+                    }
+                    if !self.queue.is_empty() && ui.button("Clear queue").clicked() {
+                        queue_edit = Some(QueueEdit::Clear);
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     if ui.button("Remove").clicked() {
                         remove = Some(idx);
                         ui.close_menu();
@@ -1819,6 +1967,33 @@ impl App {
                 });
             }
         });
+        // Drop: released the dragged row somewhere in the list.
+        if let Some(from) = self.drag_row {
+            if !ui.input(|i| i.pointer.primary_down()) {
+                if let Some(slot) = self.drop_slot.take() {
+                    self.move_track(from, slot);
+                }
+                self.drag_row = None;
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+        }
+        if let Some(edit) = queue_edit {
+            match edit {
+                QueueEdit::Next(i) => {
+                    self.queue.retain(|&q| q != i);
+                    self.queue.insert(0, i);
+                }
+                QueueEdit::Add(i) => {
+                    if !self.queue.contains(&i) {
+                        self.queue.push(i);
+                    }
+                }
+                QueueEdit::Remove(i) => self.queue.retain(|&q| q != i),
+                QueueEdit::Clear => self.queue.clear(),
+            }
+            self.replan();
+        }
         if let Some(r) = remove {
             self.remove(r);
         }
@@ -2083,6 +2258,85 @@ fn window_hwnd(frame: &eframe::Frame) -> Option<isize> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortKey {
+    /// File order (the "#" column): folder and file names, numbers compared as numbers.
+    Path,
+    Title,
+    Artist,
+    Album,
+    Duration,
+}
+
+enum QueueEdit {
+    Next(usize),
+    Add(usize),
+    Remove(usize),
+    Clear,
+}
+
+/// `order[new] = old` turned around: where each old position ends up.
+fn inverse(order: &[usize]) -> Vec<usize> {
+    let mut new_of = vec![0; order.len()];
+    for (new, &old) in order.iter().enumerate() {
+        new_of[old] = new;
+    }
+    new_of
+}
+
+/// The order after moving the item at `from` into the gap before `slot` (`slot == len` = end).
+/// None when it wouldn't move.
+fn moved_order(len: usize, from: usize, slot: usize) -> Option<Vec<usize>> {
+    if from >= len || slot > len {
+        return None;
+    }
+    let to = if slot > from { slot - 1 } else { slot };
+    if to == from {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..len).collect();
+    let item = order.remove(from);
+    order.insert(to, item);
+    Some(order)
+}
+
+/// Case-insensitive comparison where digit runs compare as numbers ("Track 2" < "Track 10").
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut n = String::new();
+                    while let Some(ch) = it.peek().copied().filter(char::is_ascii_digit) {
+                        n.push(ch);
+                        it.next();
+                    }
+                    n
+                };
+                let (na, nb) = (take(&mut x), take(&mut y));
+                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(c), Some(d)) => {
+                if c != d {
+                    return c.cmp(&d);
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
 fn is_cd_track(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cda"))
 }
@@ -2238,4 +2492,57 @@ fn desktop_icon(ui: &mut Ui, skin: Skin, active: bool) -> egui::Response {
     let fg = if active { YELLOW } else if resp.hovered() { TEAL } else { WHITE };
     p.text(rect.center_bottom() - Vec2::new(0.0, 3.0), Align2::CENTER_BOTTOM, skin.label(), pixel(14.0), fg);
     resp.on_hover_text(format!("{} skin", skin.label()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{inverse, moved_order, natural_cmp};
+    use std::cmp::Ordering::*;
+
+    /// Reorders a model playlist the way the app does and follows a few stored positions.
+    fn reorder(list: &[&str], order: &[usize], tracked: &[usize]) -> (Vec<String>, Vec<usize>) {
+        let new_of = inverse(order);
+        let list = order.iter().map(|&o| list[o].to_string()).collect();
+        (list, tracked.iter().map(|&i| new_of[i]).collect())
+    }
+
+    #[test]
+    fn dragging_moves_a_track_into_the_gap() {
+        let songs = ["a", "b", "c", "d", "e"];
+        // drag "b" (1) into the gap before "e" (slot 4) -> a c d b e
+        let (list, _) = reorder(&songs, &moved_order(5, 1, 4).unwrap(), &[]);
+        assert_eq!(list, ["a", "c", "d", "b", "e"]);
+        // drag "e" to the very top
+        let (list, _) = reorder(&songs, &moved_order(5, 4, 0).unwrap(), &[]);
+        assert_eq!(list, ["e", "a", "b", "c", "d"]);
+        // drop at the end of the list
+        let (list, _) = reorder(&songs, &moved_order(5, 0, 5).unwrap(), &[]);
+        assert_eq!(list, ["b", "c", "d", "e", "a"]);
+        // dropping right where it already is does nothing
+        assert!(moved_order(5, 2, 2).is_none() && moved_order(5, 2, 3).is_none());
+    }
+
+    #[test]
+    fn stored_positions_follow_their_songs() {
+        let songs = ["a", "b", "c", "d", "e"];
+        // playing "c" (2), selected "e" (4), queue ["a", "d"] (0, 3); then move "e" to the top
+        let order = moved_order(5, 4, 0).unwrap();
+        let (list, tracked) = reorder(&songs, &order, &[2, 4, 0, 3]);
+        let names: Vec<&str> = tracked.iter().map(|&i| list[i].as_str()).collect();
+        assert_eq!(names, ["c", "e", "a", "d"], "every position still names the same song");
+        // a full reversal (like sorting descending) too
+        let order: Vec<usize> = (0..5).rev().collect();
+        let (list, tracked) = reorder(&songs, &order, &[2, 4, 0, 3]);
+        let names: Vec<&str> = tracked.iter().map(|&i| list[i].as_str()).collect();
+        assert_eq!(names, ["c", "e", "a", "d"]);
+    }
+
+    #[test]
+    fn natural_sort_compares_numbers_as_numbers() {
+        assert_eq!(natural_cmp("Track 2", "Track 10"), Less);
+        assert_eq!(natural_cmp("track 10", "Track 9"), Greater);
+        assert_eq!(natural_cmp("01 Intro", "1 Intro"), Equal);
+        assert_eq!(natural_cmp("abc", "ABD"), Less);
+        assert_eq!(natural_cmp("disc2/01", "disc10/01"), Less);
+    }
 }

@@ -57,8 +57,9 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
 - **Shuffle without repeats**: every track plays once before any repeats, a new round never
   starts with the song that just ended, and Previous / Next step back and forth through what
   you've heard.
-- Playlist with search, drag and drop of files and folders, `.m3u`/`.m3u8` import, repeat all /
-  repeat one, and the playlist restored on the next launch.
+- Playlist with search, sorting by any column, drag-to-reorder, a play-next queue, drag and drop
+  of files and folders, `.m3u`/`.m3u8` import, repeat all / repeat one, and the playlist restored
+  on the next launch.
 - Spectrum analyser and oscilloscope driven by the audio actually playing.
 - JAMP always starts at 5% volume, so it never blasts at launch.
 - On Windows, keyboard media keys (play/pause, next, previous) and headset buttons control JAMP
@@ -149,8 +150,16 @@ JAMP will then use that `jamp-data` folder for all of its data.
 
 ### Playlist
 
-- Double-click a track to play it; right-click for **Play**, **Remove** and **Show in folder**.
+- Double-click a track to play it; right-click for **Play**, **Play next**, **Add to queue**,
+  **Remove** and **Show in folder**.
+- **Queue:** queued tracks play before the normal order (shuffle included), and the **#** column
+  shows their place in line as **+1**, **+2**, …. Right-click to remove one or clear the queue.
+- **Sort:** click a column header; click it again to reverse. Artist and Album keep albums in
+  track order, and **#** returns to file and folder order.
+- **Reorder:** drag a track up or down; a line shows where it will land. (Clear the search box
+  first, since dragging works on the whole list.)
 - Type in the search box to filter by title, artist or album.
+- Adding a folder again skips tracks that are already in the playlist.
 - **Clear** empties the playlist. Click it once to arm it, then again within 3 seconds to confirm.
 
 ### Keyboard shortcuts
