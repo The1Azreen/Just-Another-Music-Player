@@ -62,6 +62,7 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
   on the next launch.
 - Spectrum analyser and oscilloscope driven by the audio actually playing.
 - JAMP always starts at 5% volume, so it never blasts at launch.
+- Pick the output device (speakers, headphones, DAC) in Settings; switching keeps your place.
 - On Windows, keyboard media keys (play/pause, next, previous) and headset buttons control JAMP
   even when it's in the background, and the media card in Windows' volume / quick settings
   flyout shows the current track, its cover art and a seek bar.
@@ -182,6 +183,10 @@ JAMP will then use that `jamp-data` folder for all of its data.
 Open **Settings** from the top-right of the window.
 
 - **Look**: turn the neon glow on or off.
+- **Output**: choose where sound plays: speakers, headphones, a USB DAC, HDMI and so on.
+  Switching happens mid-song without losing your place. **System default** follows Windows'
+  default device when it changes (for example when you plug in headphones). If your chosen
+  device is unplugged, JAMP falls back to the default and switches back when it returns.
 - **Lyrics & covers**: turn online lookups on or off, clear the cache, or re-fetch the current
   track's lyrics and cover.
 - **Discord**: show what you're listening to on your Discord profile (see below).

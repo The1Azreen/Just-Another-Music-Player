@@ -59,6 +59,8 @@ struct Saved {
     mini_on_top: bool,
     /// Per-track lyrics timing shifts in seconds, keyed by file path (only non-zero ones).
     lyrics_shifts: HashMap<String, f64>,
+    /// Preferred playback device by name; None follows the system default.
+    output_device: Option<String>,
     maximized: bool,
 }
 
@@ -81,6 +83,7 @@ impl Default for Saved {
             mini: false,
             mini_on_top: true,
             lyrics_shifts: HashMap::new(),
+            output_device: None,
             maximized: false,
         }
     }
@@ -127,6 +130,8 @@ pub struct App {
     mini_on_top: bool,
     /// Per-track lyrics timing shifts in seconds, keyed by file path (only non-zero ones).
     lyrics_shifts: HashMap<String, f64>,
+    /// Preferred playback device by name; None follows the system default.
+    output_device: Option<String>,
     window_size: Option<Vec2>,
     maximized: bool,
     /// Applied on the first frame, once the window exists on the right monitor.
@@ -145,6 +150,12 @@ pub struct App {
     egui_ctx: egui::Context,
     scan_tx: Sender<Scan>,
     scan_rx: Receiver<Scan>,
+    /// Playback devices and the system default, as last reported by the device watcher.
+    output_devices: Vec<String>,
+    default_device: Option<String>,
+    device_rx: Receiver<(Option<String>, Vec<String>)>,
+    /// Playing on the default because the preferred device is unplugged.
+    output_fallback: bool,
     /// Drive letters whose CD has been looked up this session.
     discs_looked_up: std::collections::HashSet<char>,
     disc_tx: Sender<char>,
@@ -227,7 +238,26 @@ impl App {
         let (scan_tx, scan_rx) = channel();
         let (disc_tx, disc_rx) = channel();
 
-        let mut player = Player::new();
+        let mut player = Player::new(saved.output_device.as_deref());
+
+        // Device watcher: reports the device list and the system default whenever they change
+        // (headphones plugged in, default switched in Windows, a USB DAC unplugged).
+        let (device_tx, device_rx) = channel();
+        let watch_ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let mut last = None;
+            loop {
+                let now = (audio::default_output_name(), audio::output_devices());
+                if last.as_ref() != Some(&now) {
+                    if device_tx.send(now.clone()).is_err() {
+                        break;
+                    }
+                    watch_ctx.request_repaint();
+                    last = Some(now);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
         // Always start quiet rather than restoring whatever the last session ended at.
         player.set_volume(STARTUP_VOLUME);
 
@@ -254,6 +284,11 @@ impl App {
             mini: false,
             mini_on_top: saved.mini_on_top,
             lyrics_shifts: saved.lyrics_shifts,
+            output_device: saved.output_device.clone(),
+            output_devices: Vec::new(),
+            default_device: None,
+            device_rx,
+            output_fallback: false,
             lyrics_shift: 0.0,
             start_mini: saved.mini || opts.mini,
             window_size: saved.window_size.map(Vec2::from),
@@ -609,6 +644,29 @@ impl App {
         }
     }
 
+    /// Plays on the preferred device when it's connected, otherwise the system default (and
+    /// follows the default when it changes).
+    fn sync_output(&mut self) {
+        let preferred = self.output_device.clone().filter(|n| self.output_devices.contains(n));
+        let wanted = preferred.clone().or_else(|| self.default_device.clone());
+        if wanted.is_none() || wanted.as_deref() == self.player.device_name() {
+            return;
+        }
+        match self.player.set_output(preferred.as_deref()) {
+            Ok(()) => {
+                let fallback = self.output_device.is_some() && preferred.is_none();
+                if fallback && !self.output_fallback {
+                    let name = self.output_device.clone().unwrap_or_default();
+                    self.set_status(format!("{name} isn't connected; playing on the system default"));
+                } else if !fallback && self.output_fallback {
+                    self.set_status(format!("Back on {}", self.player.device_name().unwrap_or("your device")));
+                }
+                self.output_fallback = fallback;
+            }
+            Err(e) => self.set_status(format!("Couldn't switch output: {e}")),
+        }
+    }
+
     /// ReplayGain to apply to a playlist entry, in dB.
     fn rg_gain(&self, idx: usize) -> f32 {
         let info = self.meta_of(idx).map(|m| m.replaygain).unwrap_or_default();
@@ -861,6 +919,15 @@ impl App {
                 self.player.seek(t);
                 self.pending_seek = None;
             }
+        }
+        let mut devices_changed = false;
+        while let Ok((default, list)) = self.device_rx.try_recv() {
+            self.default_device = default;
+            self.output_devices = list;
+            devices_changed = true;
+        }
+        if devices_changed {
+            self.sync_output();
         }
         while let Ok(letter) = self.disc_rx.try_recv() {
             let on_disc = |p: &PathBuf| is_cd_track(p) && crate::cdda::drive_letter(p) == Some(letter);
@@ -1558,6 +1625,36 @@ impl App {
                     set_glow(self.glow);
                 }
 
+                heading(ui, "Output");
+                let mut choice = self.output_device.clone();
+                let default_label = match &self.default_device {
+                    Some(d) => format!("System default ({d})"),
+                    None => "System default".into(),
+                };
+                egui::ComboBox::from_id_salt("output-device")
+                    .width(320.0)
+                    .selected_text(match &choice {
+                        Some(n) if !self.output_devices.contains(n) => format!("{n} (not connected)"),
+                        Some(n) => n.clone(),
+                        None => default_label.clone(),
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut choice, None, default_label.as_str());
+                        for name in &self.output_devices {
+                            ui.selectable_value(&mut choice, Some(name.clone()), name.as_str());
+                        }
+                        // a saved device that's unplugged stays selectable
+                        if let Some(missing) = self.output_device.clone().filter(|n| !self.output_devices.contains(n)) {
+                            ui.selectable_value(&mut choice, Some(missing.clone()), format!("{missing} (not connected)"));
+                        }
+                    });
+                if choice != self.output_device {
+                    self.output_device = choice;
+                    self.output_fallback = false;
+                    self.sync_output();
+                }
+                ui.label(RichText::new(format!("Playing on: {}", self.player.device_name().unwrap_or("no device"))).small().color(DIM));
+
                 heading(ui, "ReplayGain");
                 let before = self.replaygain.clone();
                 let rg = &mut self.replaygain;
@@ -2200,6 +2297,7 @@ impl eframe::App for App {
             mini: self.mini,
             mini_on_top: self.mini_on_top,
             lyrics_shifts: self.lyrics_shifts.clone(),
+            output_device: self.output_device.clone(),
             window_size: self.window_size.map(|s| [s.x, s.y]),
             maximized: self.maximized,
         };

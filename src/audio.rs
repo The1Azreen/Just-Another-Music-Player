@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::cpal::traits::HostTrait;
+use rodio::{DeviceTrait, OutputStream, OutputStreamHandle, Sink, Source};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymError;
@@ -436,6 +437,38 @@ impl Source for StreamSource {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Output devices
+
+/// Names of the playback devices currently available.
+pub fn output_devices() -> Vec<String> {
+    rodio::cpal::default_host()
+        .output_devices()
+        .map(|devices| devices.filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// Name of the system's default playback device.
+pub fn default_output_name() -> Option<String> {
+    rodio::cpal::default_host().default_output_device()?.name().ok()
+}
+
+/// Opens a device by name, or the system default for `None`.
+fn open_output(name: Option<&str>) -> Result<(OutputStream, OutputStreamHandle, String), String> {
+    let host = rodio::cpal::default_host();
+    let device = match name {
+        Some(n) => host
+            .output_devices()
+            .map_err(|e| e.to_string())?
+            .find(|d| d.name().is_ok_and(|x| x == n))
+            .ok_or_else(|| format!("\"{n}\" isn't connected"))?,
+        None => host.default_output_device().ok_or("no audio output device")?,
+    };
+    let device_name = device.name().unwrap_or_default();
+    let (stream, handle) = OutputStream::try_from_device(&device).map_err(|e| format!("can't open {device_name}: {e}"))?;
+    Ok((stream, handle, device_name))
+}
+
+// ---------------------------------------------------------------------------------------------
 // Player
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -464,13 +497,24 @@ pub struct Player {
     paused: bool,
     pub info: StreamInfo,
     pub last_error: Option<String>,
+    /// Name of the playback device in use.
+    device: Option<String>,
 }
 
 impl Player {
-    pub fn new() -> Self {
-        let (stream, handle, err) = match OutputStream::try_default() {
-            Ok((s, h)) => (Some(s), Some(h), None),
-            Err(e) => (None, None, Some(format!("No audio output device: {e}"))),
+    /// Opens `device` (by name), falling back to the system default if it isn't available.
+    pub fn new(device: Option<&str>) -> Self {
+        let (opened, mut err) = match open_output(device) {
+            Ok(o) => (Some(o), None),
+            Err(e) if device.is_some() => (open_output(None).ok(), Some(format!("{e}; using the system default"))),
+            Err(e) => (None, Some(format!("No audio output device: {e}"))),
+        };
+        if opened.is_none() && err.is_none() {
+            err = Some("No audio output device".into());
+        }
+        let (stream, handle, device_name) = match opened {
+            Some((s, h, n)) => (Some(s), Some(h), Some(n)),
+            None => (None, None, None),
         };
         Player {
             sink: None,
@@ -488,7 +532,27 @@ impl Player {
             paused: false,
             info: StreamInfo::default(),
             last_error: err,
+            device: device_name,
         }
+    }
+
+    pub fn device_name(&self) -> Option<&str> {
+        self.device.as_deref()
+    }
+
+    /// Moves playback to another device (`None` = system default). The playing track carries
+    /// on from the same spot, paused or not. On failure nothing changes.
+    pub fn set_output(&mut self, device: Option<&str>) -> Result<(), String> {
+        let (stream, handle, name) = open_output(device)?;
+        let resume = self.current.clone().map(|path| (path, self.position(), self.paused, self.gain_db));
+        self.stop(); // the old sink goes before its stream
+        self.handle = Some(handle);
+        self._stream = Some(stream);
+        self.device = Some(name);
+        if let Some((path, pos, paused, gain)) = resume {
+            self.load(&path, pos, paused, gain)?;
+        }
+        Ok(())
     }
 
     pub fn load(&mut self, path: &Path, start: f64, paused: bool, gain_db: f32) -> Result<(), String> {
@@ -858,7 +922,7 @@ mod gain_tests {
         std::fs::write(&path, wav).unwrap();
 
         let rms = |gain_db: f32| {
-            let player = Player::new();
+            let player = Player::new(None);
             let (backend, first, ch, rate, _, _) = open_backend(&path, 0.0).unwrap();
             let src = player.source(backend, first, ch, rate, TrackState::new(rate, gain_db), Arc::new(AtomicBool::new(false)));
             let out: Vec<f32> = src.collect();
@@ -872,3 +936,4 @@ mod gain_tests {
         assert!((boost - 3.0).abs() < 0.05, "+3 dB gain changed level by {boost:.2} dB");
     }
 }
+
