@@ -219,6 +219,8 @@ On Windows, JAMP plays audio CDs directly from the drive. Windows shows a CD's t
 
 ### Mini player
 
+![The mini player](docs/screenshots/mini.png)
+
 Click **Mini** at the top of the window (or press **Ctrl+M**) to shrink JAMP into a small
 always-on-top player with the cover, title and artist, a seek bar, previous / play / next,
 shuffle, repeat, volume and a live spectrum.
@@ -245,6 +247,8 @@ next to the format details. JAMP doesn't calculate ReplayGain itself; tools such
 MusicBrainz Picard or `loudgain` can add the tags to files that lack them.
 
 ### Equalizer
+
+![The equalizer with the Rock preset](docs/screenshots/equalizer.png)
 
 Open it with **EQ** at the top of the window (or the **EQ** button on the Amp skin).
 

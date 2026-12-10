@@ -36,6 +36,8 @@ pub struct Options {
     pub open_settings: bool,
     pub open_eq: bool,
     pub mini: bool,
+    /// Window size from --size; wins over the saved / first-run size.
+    pub size: Option<[f32; 2]>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -293,7 +295,7 @@ impl App {
             start_mini: saved.mini || opts.mini,
             window_size: saved.window_size.map(Vec2::from),
             maximized: saved.maximized,
-            restore_window: Some((saved.window_size, saved.maximized)),
+            restore_window: Some((opts.size.or(saved.window_size), saved.maximized && opts.size.is_none())),
             restore_wait: 0,
             #[cfg(windows)]
             thumbbar: None,
@@ -1627,9 +1629,11 @@ impl App {
 
                 heading(ui, "Output");
                 let mut choice = self.output_device.clone();
+                // Screenshots are for the README: keep this machine's device names out of them.
+                let private = self.screenshot.is_some();
                 let default_label = match &self.default_device {
-                    Some(d) => format!("System default ({d})"),
-                    None => "System default".into(),
+                    Some(d) if !private => format!("System default ({d})"),
+                    _ => "System default".into(),
                 };
                 egui::ComboBox::from_id_salt("output-device")
                     .width(320.0)
@@ -1653,7 +1657,9 @@ impl App {
                     self.output_fallback = false;
                     self.sync_output();
                 }
-                ui.label(RichText::new(format!("Playing on: {}", self.player.device_name().unwrap_or("no device"))).small().color(DIM));
+                if !private {
+                    ui.label(RichText::new(format!("Playing on: {}", self.player.device_name().unwrap_or("no device"))).small().color(DIM));
+                }
 
                 heading(ui, "ReplayGain");
                 let before = self.replaygain.clone();

@@ -44,6 +44,7 @@ jamp [FILES/FOLDERS/PLAYLISTS...] [options]
   --settings                               open the settings window at start
   --eq                                     open the equalizer at start
   --mini                                   start as the mini player
+  --size <width>x<height>                  window size, e.g. 1280x800
   --screenshot-dir <dir>                   screenshot every skin into <dir> and quit
   -h, --help                               this text";
 
@@ -63,6 +64,7 @@ fn main() -> eframe::Result {
             "--size" => {
                 if let Some((w, h)) = args.next().as_deref().and_then(|s| s.split_once('x')) {
                     size = [w.parse().unwrap_or(size[0]), h.parse().unwrap_or(size[1])];
+                    opts.size = Some(size);
                 }
             }
             "-h" | "--help" => {
