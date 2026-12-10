@@ -55,6 +55,7 @@ pub fn cache_dir() -> PathBuf {
         .unwrap_or_else(|| dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("jamp"));
     let _ = std::fs::create_dir_all(dir.join("lyrics"));
     let _ = std::fs::create_dir_all(dir.join("covers"));
+    let _ = std::fs::create_dir_all(dir.join("discs"));
     dir
 }
 
@@ -149,6 +150,34 @@ pub fn resolve(path: &Path, meta: &TrackMeta, allow_online: bool) -> Extras {
     }
 
     Extras { path: path.to_path_buf(), cover, lyrics, cover_url, art_file: None }
+}
+
+/// Names for a CD from the disc cache (no network).
+pub fn cached_disc(disc_id: &str) -> Option<crate::cdda::DiscInfo> {
+    if disc_id.is_empty() {
+        return None;
+    }
+    let bytes = std::fs::read(cache_dir().join("discs").join(disc_id)).ok()?;
+    if bytes == MISS {
+        return None;
+    }
+    crate::cdda::parse_disc_reply(&serde_json::from_slice(&bytes).ok()?, disc_id)
+}
+
+/// Looks a CD up on MusicBrainz by disc ID (falling back to a fuzzy match on its track layout)
+/// and caches the reply. True when new names were fetched, so the playlist should refresh.
+pub fn lookup_disc(toc: &crate::cdda::Toc, allow_online: bool) -> bool {
+    let id = toc.disc_id();
+    if id.is_empty() {
+        return false;
+    }
+    let key = Some(id.clone());
+    let fetched = cached_or_fetch("discs", &key, allow_online, || {
+        let url = format!("https://musicbrainz.org/ws/2/discid/{id}");
+        let reply = get_json(&agent(), &url, &[("toc", &toc.mb_toc()), ("inc", "recordings artist-credits"), ("fmt", "json")])?;
+        Ok(reply.filter(|v| crate::cdda::parse_disc_reply(v, &id).is_some()).map(|v| v.to_string().into_bytes()))
+    });
+    matches!(fetched, Some((_, Origin::Online)))
 }
 
 fn lyrics_key(meta: &TrackMeta) -> Option<String> {

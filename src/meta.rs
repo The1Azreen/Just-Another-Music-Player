@@ -62,6 +62,10 @@ pub fn read_meta(path: &Path) -> TrackMeta {
     let (guess_artist, guess_title) = guess_from_filename(path);
     let mut meta = TrackMeta { title: guess_title, artist: guess_artist, codec, ..Default::default() };
 
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cda")) {
+        return crate::cdda::read_meta(path).unwrap_or(TrackMeta { codec: "CD".into(), ..meta });
+    }
+
     let Ok(file) = lofty::read_from_path(path) else {
         if crate::audio::ffmpeg_available() {
             meta.duration = crate::audio::ffprobe_duration(path);

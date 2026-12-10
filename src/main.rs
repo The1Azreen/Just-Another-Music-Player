@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod cdda;
 mod discord;
 mod eq;
 mod lyrics;

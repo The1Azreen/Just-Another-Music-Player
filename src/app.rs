@@ -145,6 +145,10 @@ pub struct App {
     egui_ctx: egui::Context,
     scan_tx: Sender<Scan>,
     scan_rx: Receiver<Scan>,
+    /// Drive letters whose CD has been looked up this session.
+    discs_looked_up: std::collections::HashSet<char>,
+    disc_tx: Sender<char>,
+    disc_rx: Receiver<char>,
     /// Folder scans running in the background, and tracks they've found so far.
     scanning: usize,
     scan_found: usize,
@@ -214,6 +218,7 @@ impl App {
         });
         let (extras_tx, extras_rx) = channel();
         let (scan_tx, scan_rx) = channel();
+        let (disc_tx, disc_rx) = channel();
 
         let mut player = Player::new();
         // Always start quiet rather than restoring whatever the last session ended at.
@@ -259,6 +264,9 @@ impl App {
             egui_ctx: cc.egui_ctx.clone(),
             scan_tx,
             scan_rx,
+            discs_looked_up: Default::default(),
+            disc_tx,
+            disc_rx,
             scanning: 0,
             scan_found: 0,
             autoplay_pending: false,
@@ -363,6 +371,9 @@ impl App {
 
     fn append(&mut self, files: Vec<PathBuf>) {
         for f in files {
+            if is_cd_track(&f) {
+                self.lookup_disc_of(&f);
+            }
             if !self.library.contains_key(&f) {
                 // placeholder from the file name until the tag reader gets to it
                 let mut m = TrackMeta::default();
@@ -438,6 +449,37 @@ impl App {
         true
     }
 
+    /// Finds lyrics and cover art for a track on a worker thread (`meta` None = read it fresh).
+    fn spawn_extras(&mut self, path: PathBuf, meta: Option<TrackMeta>, ctx: &egui::Context) {
+        let online = self.online;
+        let tx = self.extras_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let meta = meta.unwrap_or_else(|| meta::read_meta(&path));
+            let mut extras = online::resolve(&path, &meta, online);
+            extras.art_file = extras.cover.as_ref().and_then(|(img, _)| write_art(&path, img));
+            let _ = tx.send(extras);
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Looks up a CD's names on MusicBrainz once per session (cached per disc afterwards).
+    fn lookup_disc_of(&mut self, path: &Path) {
+        let Some(letter) = crate::cdda::drive_letter(path) else { return };
+        if !self.discs_looked_up.insert(letter) {
+            return;
+        }
+        let (online, tx, ctx) = (self.online, self.disc_tx.clone(), self.ctx_clone());
+        std::thread::spawn(move || {
+            if let Ok(toc) = crate::cdda::read_toc(letter) {
+                if online::lookup_disc(&toc, online) {
+                    let _ = tx.send(letter);
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
     /// Everything that follows a track starting, whether it was loaded or handed over gaplessly.
     fn track_started(&mut self, idx: usize, ctx: &egui::Context) {
         let Some(path) = self.playlist.get(idx).cloned() else { return };
@@ -458,16 +500,7 @@ impl App {
         self.extras_loading = true;
 
         let meta = self.library.get(&path).cloned().filter(|m| m.tagged || m.duration.is_some());
-        let online = self.online;
-        let tx = self.extras_tx.clone();
-        let ctx2 = ctx.clone();
-        std::thread::spawn(move || {
-            let meta = meta.unwrap_or_else(|| meta::read_meta(&path));
-            let mut extras = online::resolve(&path, &meta, online);
-            extras.art_file = extras.cover.as_ref().and_then(|(img, _)| write_art(&path, img));
-            let _ = tx.send(extras);
-            ctx2.request_repaint();
-        });
+        self.spawn_extras(path, meta, ctx);
 
         let title = self.meta_of(idx).map(|m| m.display_title()).unwrap_or_default();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} — JAMP")));
@@ -751,6 +784,16 @@ impl App {
             if self.player.is_loaded() && self.duration() > 0.0 {
                 self.player.seek(t);
                 self.pending_seek = None;
+            }
+        }
+        while let Ok(letter) = self.disc_rx.try_recv() {
+            let on_disc = |p: &PathBuf| is_cd_track(p) && crate::cdda::drive_letter(p) == Some(letter);
+            for p in self.playlist.iter().filter(|p| on_disc(p)) {
+                let _ = self.meta_tx.send(p.clone());
+            }
+            if let Some(path) = self.current.and_then(|i| self.playlist.get(i)).filter(|p| on_disc(p)).cloned() {
+                self.extras_loading = true;
+                self.spawn_extras(path, None, ctx); // now with real names: lyrics + cover
             }
         }
         while let Ok(msg) = self.scan_rx.try_recv() {
@@ -2038,6 +2081,10 @@ fn window_hwnd(frame: &eframe::Frame) -> Option<isize> {
         RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
         _ => None,
     }
+}
+
+fn is_cd_track(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cda"))
 }
 
 /// Expands folders (recursively, sorted) and .m3u playlists into audio files.

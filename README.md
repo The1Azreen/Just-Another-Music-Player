@@ -48,6 +48,7 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
 - **Gapless playback**: the next track is queued shortly before the current one ends and
   starts the instant it finishes, so live albums and DJ mixes play without breaks. (Applies
   between tracks with the same sample rate and channel count; others change over normally.)
+- **Audio CDs** (Windows): play CDs straight from the drive, with track names from MusicBrainz.
 - **Mini player**: a small always-on-top strip with cover, title, seek bar and controls.
 - **ReplayGain**: tracks play at a consistent loudness using the gain stored in their tags
   (track or album mode, with clipping protection). See [ReplayGain](#replaygain).
@@ -176,6 +177,21 @@ Open **Settings** from the top-right of the window.
   track's lyrics and cover.
 - **Discord**: show what you're listening to on your Discord profile (see below).
 - **Playlist**: clear the playlist, and check whether ffmpeg was found.
+
+### Audio CDs
+
+On Windows, JAMP plays audio CDs directly from the drive. Windows shows a CD's tracks as
+`Track01.cda`, `Track02.cda`, …: add them with **Add folder** (pick the CD drive),
+**Open files**, or by dragging them from Explorer.
+
+- Audio is read straight off the disc (it's uncompressed, so nothing is lost), with a few seconds
+  of read-ahead so a slow drive doesn't cause skips. A badly scratched spot becomes a moment of
+  silence instead of stopping the track.
+- Seeking is exact, and CD tracks play gaplessly into each other.
+- CDs carry no track names, so JAMP identifies the disc by its MusicBrainz disc ID (a fingerprint
+  of its track layout) and fetches the album, artist and track titles when online lookups are on.
+  The names are cached per disc; lyrics and cover art then follow as for any other track.
+- The first play can take a moment while the drive spins up.
 
 ### Mini player
 
