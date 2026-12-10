@@ -16,6 +16,8 @@ use crate::theme::*;
 const BANDS: usize = 32;
 const ROW_H: f32 = 20.0;
 const STARTUP_VOLUME: f32 = 0.05;
+/// Queue the next track this long before the current one ends, for gapless playback.
+const PRELOAD_SECS: f64 = 12.0;
 
 #[derive(Default)]
 pub struct Options {
@@ -120,6 +122,16 @@ pub struct App {
     /// Start playing the first track the next scan batch delivers.
     autoplay_pending: bool,
     history: Vec<usize>,
+    /// Shuffle: tracks not yet played this round, in the order they'll play.
+    shuffle_queue: Vec<usize>,
+    /// Shuffle: tracks stepped back over with Previous; Next returns to them first.
+    shuffle_forward: Vec<usize>,
+    /// Shuffle was just turned on (or the playlist reset): build a new order when needed.
+    shuffle_fresh: bool,
+    /// Playlist index queued behind the current track for a gapless hand-over.
+    preloaded: Option<usize>,
+    /// Player generation a preload was already attempted for (one try per playback).
+    preload_gen: Option<u64>,
     rng: u64,
 
     filter: String,
@@ -214,6 +226,11 @@ impl App {
             scan_found: 0,
             autoplay_pending: false,
             history: Vec::new(),
+            shuffle_queue: Vec::new(),
+            shuffle_forward: Vec::new(),
+            shuffle_fresh: true,
+            preloaded: None,
+            preload_gen: None,
             rng: 0x9E37_79B9_7F4A_7C15 ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1),
             filter: String::new(),
             filtered: Vec::new(),
@@ -316,8 +333,14 @@ impl App {
                 let _ = self.meta_tx.send(f.clone());
             }
             self.playlist.push(f);
+            // New tracks join the current shuffle round at random spots.
+            if self.shuffle && !self.shuffle_fresh {
+                let at = (self.rand() % (self.shuffle_queue.len() as u64 + 1)) as usize;
+                self.shuffle_queue.insert(at, self.playlist.len() - 1);
+            }
         }
         self.filter_dirty = true;
+        self.replan();
     }
 
     fn remove(&mut self, idx: usize) {
@@ -335,7 +358,16 @@ impl App {
         };
         self.selected = self.selected.filter(|s| *s < self.playlist.len());
         self.history.clear();
+        for list in [&mut self.shuffle_queue, &mut self.shuffle_forward] {
+            list.retain(|&i| i != idx);
+            for i in list.iter_mut() {
+                if *i > idx {
+                    *i -= 1;
+                }
+            }
+        }
         self.filter_dirty = true;
+        self.replan();
     }
 
     fn clear(&mut self) {
@@ -346,7 +378,11 @@ impl App {
         self.cover = None;
         self.lyrics = None;
         self.history.clear();
+        self.shuffle_queue.clear();
+        self.shuffle_forward.clear();
+        self.shuffle_fresh = true;
         self.filter_dirty = true;
+        self.replan();
     }
 
     fn meta_of(&self, idx: usize) -> Option<&TrackMeta> {
@@ -360,6 +396,16 @@ impl App {
             self.set_status(e);
             return false;
         }
+        self.track_started(idx, ctx);
+        true
+    }
+
+    /// Everything that follows a track starting, whether it was loaded or handed over gaplessly.
+    fn track_started(&mut self, idx: usize, ctx: &egui::Context) {
+        let Some(path) = self.playlist.get(idx).cloned() else { return };
+        self.preloaded = None;
+        self.preload_gen = None;
+        self.consume(idx);
         if let Some(prev) = self.current.filter(|c| *c != idx) {
             self.history.push(prev);
         }
@@ -386,7 +432,6 @@ impl App {
 
         let title = self.meta_of(idx).map(|m| m.display_title()).unwrap_or_default();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} — JAMP")));
-        true
     }
 
     fn play_index(&mut self, idx: usize, ctx: &egui::Context) {
@@ -398,7 +443,7 @@ impl App {
     fn advance(&mut self, manual: bool, ctx: &egui::Context) {
         // every pass that doesn't return is one more unplayable track
         for skipped in 0..self.playlist.len().max(1) {
-            let Some(i) = self.next_index(manual) else { break };
+            let Some(i) = self.upcoming(manual) else { break };
             if self.load_index(i, false, ctx) {
                 if skipped > 0 {
                     let s = if skipped == 1 { "" } else { "s" };
@@ -406,7 +451,8 @@ impl App {
                 }
                 return;
             }
-            // Treat the broken track as "current" so the next pick moves past it.
+            // Treat the broken track as played so the next pick moves past it.
+            self.consume(i);
             self.current = Some(i);
             if !manual && self.repeat == Repeat::One {
                 break;
@@ -423,27 +469,89 @@ impl App {
         }
     }
 
-    fn next_index(&mut self, manual: bool) -> Option<usize> {
+    /// The track that should play next, without using it up: gapless playback looks ahead,
+    /// and the plan may still change before the current track ends.
+    fn upcoming(&mut self, manual: bool) -> Option<usize> {
         let n = self.playlist.len();
         if n == 0 {
             return None;
         }
         if !manual && self.repeat == Repeat::One {
-            return self.current;
+            return self.current.or(Some(0));
         }
-        if self.shuffle && n > 1 {
-            loop {
-                let i = (self.rand() % n as u64) as usize;
-                if Some(i) != self.current {
-                    return Some(i);
-                }
+        let wrap = manual || self.repeat == Repeat::All;
+        if self.shuffle {
+            if let Some(&i) = self.shuffle_forward.last() {
+                return Some(i);
             }
+            if self.shuffle_fresh {
+                self.reshuffle(true); // the playing track already counts as played
+            } else if self.shuffle_queue.is_empty() && wrap {
+                self.reshuffle(false);
+            }
+            // a one-track playlist has nothing else to shuffle to
+            return self.shuffle_queue.first().copied().or((n == 1 && wrap).then_some(0));
         }
         match self.current {
             None => Some(0),
             Some(c) if c + 1 < n => Some(c + 1),
-            Some(_) if manual || self.repeat == Repeat::All => Some(0),
+            Some(_) if wrap => Some(0),
             Some(_) => None,
+        }
+    }
+
+    /// Marks a track as played for this shuffle round.
+    fn consume(&mut self, idx: usize) {
+        if self.shuffle_forward.last() == Some(&idx) {
+            self.shuffle_forward.pop();
+        }
+        self.shuffle_queue.retain(|&i| i != idx);
+    }
+
+    /// A new shuffle round in random order (Fisher-Yates): each track plays once before any
+    /// repeats. The first round leaves out the track already playing (it's been heard); later
+    /// rounds hold every track but never start with the song that just ended.
+    fn reshuffle(&mut self, exclude_current: bool) {
+        let mut order: Vec<usize> =
+            (0..self.playlist.len()).filter(|i| !exclude_current || Some(*i) != self.current).collect();
+        for i in (1..order.len()).rev() {
+            let j = (self.rand() % (i as u64 + 1)) as usize;
+            order.swap(i, j);
+        }
+        if order.len() > 1 && order.first() == self.current.as_ref() {
+            let j = 1 + (self.rand() % (order.len() as u64 - 1)) as usize;
+            order.swap(0, j);
+        }
+        self.shuffle_queue = order;
+        self.shuffle_forward.clear();
+        self.shuffle_fresh = false;
+    }
+
+    /// The next track changed (playlist edited, shuffle/repeat toggled): drop anything queued.
+    fn replan(&mut self) {
+        self.player.cancel_preload();
+        self.preloaded = None;
+        self.preload_gen = None;
+    }
+
+    /// Shortly before the end, queues the next track behind this one for a gapless hand-over.
+    fn maybe_preload(&mut self) {
+        if !self.player.is_loaded() || self.player.has_preload() {
+            return;
+        }
+        let generation = self.player.generation();
+        if self.preload_gen == Some(generation) {
+            return; // already tried for this playback (e.g. formats didn't match)
+        }
+        let dur = self.duration();
+        if dur <= 0.0 || dur - self.player.position() > PRELOAD_SECS {
+            return;
+        }
+        self.preload_gen = Some(generation);
+        let Some(i) = self.upcoming(false) else { return };
+        let Some(path) = self.playlist.get(i).cloned() else { return };
+        if let Ok(true) = self.player.preload(&path) {
+            self.preloaded = Some(i);
         }
     }
 
@@ -479,12 +587,21 @@ impl App {
             Action::Prev => {
                 if self.player.position() > 3.0 {
                     self.player.seek(0.0);
-                } else if let Some(i) = if self.shuffle { self.history.pop() } else { None }
-                    .or_else(|| self.current.map(|c| if c == 0 { self.playlist.len().saturating_sub(1) } else { c - 1 }))
-                {
-                    let hist = std::mem::take(&mut self.history);
+                } else if self.shuffle {
+                    match self.history.pop() {
+                        Some(i) => {
+                            // Next should come back to the track we're leaving.
+                            if let Some(c) = self.current {
+                                self.shuffle_forward.push(c);
+                            }
+                            let hist = std::mem::take(&mut self.history);
+                            self.play_index(i, ctx);
+                            self.history = hist;
+                        }
+                        None => self.player.seek(0.0), // nothing earlier this session
+                    }
+                } else if let Some(i) = self.current.map(|c| if c == 0 { self.playlist.len().saturating_sub(1) } else { c - 1 }) {
                     self.play_index(i, ctx);
-                    self.history = hist;
                 }
             }
             Action::Seek(t) => {
@@ -495,13 +612,20 @@ impl App {
             }
             Action::Volume(v) => self.player.set_volume(v),
             Action::Open => self.open_files(),
-            Action::Shuffle => self.shuffle = !self.shuffle,
+            Action::Shuffle => {
+                self.shuffle = !self.shuffle;
+                self.shuffle_queue.clear();
+                self.shuffle_forward.clear();
+                self.shuffle_fresh = true;
+                self.replan();
+            }
             Action::Repeat => {
                 self.repeat = match self.repeat {
                     Repeat::Off => Repeat::All,
                     Repeat::All => Repeat::One,
                     Repeat::One => Repeat::Off,
-                }
+                };
+                self.replan();
             }
             Action::PlayIndex(i) => self.play_index(i, ctx),
             Action::TogglePlaylist => self.amp_playlist = !self.amp_playlist,
@@ -583,6 +707,21 @@ impl App {
                 }
             }
         }
+        // Gapless hand-over: the queued track has started playing on the same stream.
+        if let Some(path) = self.player.poll_transition() {
+            let idx = self
+                .preloaded
+                .take()
+                .filter(|&i| self.playlist.get(i) == Some(&path))
+                .or_else(|| self.playlist.iter().position(|p| *p == path));
+            if let Some(i) = idx {
+                self.track_started(i, ctx);
+            }
+        }
+        if self.preloaded.is_some() && !self.player.has_preload() {
+            self.preloaded = None; // a seek or reload dropped it
+        }
+        self.maybe_preload();
         if self.player.track_finished() {
             self.advance(false, ctx);
         }

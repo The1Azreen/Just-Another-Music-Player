@@ -309,6 +309,26 @@ struct TrackState {
     finished: AtomicBool,
 }
 
+impl TrackState {
+    fn new(rate: u32) -> Arc<TrackState> {
+        Arc::new(TrackState {
+            frames_played: AtomicU64::new(0),
+            sample_rate: AtomicU32::new(rate),
+            finished: AtomicBool::new(false),
+        })
+    }
+}
+
+/// The next track, already queued behind the current one on the same stream so the hand-over
+/// happens inside the audio thread with no gap.
+struct Queued {
+    path: PathBuf,
+    state: Arc<TrackState>,
+    /// Set to drop the queued track if the plan changes; it then plays nothing.
+    cancel: Arc<AtomicBool>,
+    info: StreamInfo,
+}
+
 struct StreamSource {
     backend: Box<dyn Backend>,
     buf: Vec<f32>,
@@ -316,6 +336,7 @@ struct StreamSource {
     channels: u16,
     rate: u32,
     state: Arc<TrackState>,
+    cancel: Arc<AtomicBool>,
     tap: Arc<Mutex<VecDeque<f32>>>,
     tap_pending: Vec<f32>,
     frame_acc: f32,
@@ -326,6 +347,10 @@ impl Iterator for StreamSource {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.state.finished.store(true, Ordering::Release);
+            return None;
+        }
         while self.idx >= self.buf.len() {
             match self.backend.next_chunk() {
                 Some(chunk) => {
@@ -393,6 +418,9 @@ pub struct Player {
     _stream: Option<OutputStream>,
     state: Arc<TrackState>,
     tap: Arc<Mutex<VecDeque<f32>>>,
+    next: Option<Queued>,
+    /// Bumped on every load (including seeks), so the app can tell its preload went stale.
+    generation: u64,
     current: Option<PathBuf>,
     offset: f64,
     volume: f32,
@@ -411,12 +439,10 @@ impl Player {
             sink: None,
             handle,
             _stream: stream,
-            state: Arc::new(TrackState {
-                frames_played: AtomicU64::new(0),
-                sample_rate: AtomicU32::new(44_100),
-                finished: AtomicBool::new(false),
-            }),
+            state: TrackState::new(44_100),
             tap: Arc::new(Mutex::new(VecDeque::with_capacity(TAP_LEN))),
+            next: None,
+            generation: 0,
             current: None,
             offset: 0.0,
             volume: 0.05,
@@ -432,23 +458,8 @@ impl Player {
 
         let (backend, first, channels, rate, via_ffmpeg, position) = open_backend(path, start)?;
 
-        let state = Arc::new(TrackState {
-            frames_played: AtomicU64::new(0),
-            sample_rate: AtomicU32::new(rate),
-            finished: AtomicBool::new(false),
-        });
-        let source = StreamSource {
-            backend,
-            buf: first,
-            idx: 0,
-            channels: channels.max(1),
-            rate,
-            state: state.clone(),
-            tap: self.tap.clone(),
-            tap_pending: Vec::with_capacity(256),
-            frame_acc: 0.0,
-            frame_pos: 0,
-        };
+        let state = TrackState::new(rate);
+        let source = self.source(backend, first, channels, rate, state.clone(), Arc::new(AtomicBool::new(false)));
 
         let sink = Sink::try_new(handle).map_err(|e| e.to_string())?;
         sink.set_volume(self.volume);
@@ -456,6 +467,7 @@ impl Player {
             sink.pause();
         }
         sink.append(source);
+        self.generation += 1;
 
         self.sink = Some(sink);
         self.state = state;
@@ -467,7 +479,84 @@ impl Player {
         Ok(())
     }
 
+    fn source(
+        &self,
+        backend: Box<dyn Backend>,
+        first: Vec<f32>,
+        channels: u16,
+        rate: u32,
+        state: Arc<TrackState>,
+        cancel: Arc<AtomicBool>,
+    ) -> StreamSource {
+        StreamSource {
+            backend,
+            buf: first,
+            idx: 0,
+            channels: channels.max(1),
+            rate,
+            state,
+            cancel,
+            tap: self.tap.clone(),
+            tap_pending: Vec::with_capacity(256),
+            frame_acc: 0.0,
+            frame_pos: 0,
+        }
+    }
+
+    /// Queues `path` to start the instant the current track ends (gapless). Returns false when
+    /// it can't be spliced in seamlessly (a different sample rate or channel count), in which
+    /// case the app starts it the ordinary way.
+    pub fn preload(&mut self, path: &Path) -> Result<bool, String> {
+        self.cancel_preload();
+        let Some(sink) = &self.sink else { return Ok(false) };
+        let (backend, first, channels, rate, via_ffmpeg, _) = open_backend(path, 0.0)?;
+        if channels != self.info.channels || rate != self.info.sample_rate {
+            return Ok(false);
+        }
+        let state = TrackState::new(rate);
+        let cancel = Arc::new(AtomicBool::new(false));
+        sink.append(self.source(backend, first, channels, rate, state.clone(), cancel.clone()));
+        self.next = Some(Queued {
+            path: path.to_path_buf(),
+            state,
+            cancel,
+            info: StreamInfo { channels, sample_rate: rate, via_ffmpeg },
+        });
+        Ok(true)
+    }
+
+    pub fn cancel_preload(&mut self) {
+        if let Some(q) = self.next.take() {
+            q.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn has_preload(&self) -> bool {
+        self.next.is_some()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Once the queued track has taken over, makes it the current one and returns its path.
+    pub fn poll_transition(&mut self) -> Option<PathBuf> {
+        let started = self.next.as_ref().is_some_and(|q| {
+            self.state.finished.load(Ordering::Acquire) && q.state.frames_played.load(Ordering::Relaxed) > 0
+        });
+        if !started {
+            return None;
+        }
+        let q = self.next.take()?;
+        self.state = q.state;
+        self.current = Some(q.path.clone());
+        self.offset = 0.0;
+        self.info = q.info;
+        Some(q.path)
+    }
+
     pub fn stop(&mut self) {
+        self.next = None; // the sink (and anything queued on it) goes with it
         if let Some(sink) = self.sink.take() {
             sink.stop();
         }

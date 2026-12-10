@@ -45,8 +45,14 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
   MP3, MP2, FLAC, WAV, OGG Vorbis, AAC/M4A, ALAC, AIFF, CAF, MKA/WebM and ADPCM.
 - If [ffmpeg](https://ffmpeg.org/) is on your `PATH` or sitting next to the JAMP executable,
   JAMP uses it for everything else: Opus, WMA, APE, WavPack, TTA, AC3, DSD and more.
-- Playlist with search, drag and drop of files and folders, `.m3u`/`.m3u8` import, shuffle,
-  repeat all / repeat one, and the playlist restored on the next launch.
+- **Gapless playback**: the next track is queued shortly before the current one ends and
+  starts the instant it finishes, so live albums and DJ mixes play without breaks. (Applies
+  between tracks with the same sample rate and channel count; others change over normally.)
+- **Shuffle without repeats**: every track plays once before any repeats, a new round never
+  starts with the song that just ended, and Previous / Next step back and forth through what
+  you've heard.
+- Playlist with search, drag and drop of files and folders, `.m3u`/`.m3u8` import, repeat all /
+  repeat one, and the playlist restored on the next launch.
 - Spectrum analyser and oscilloscope driven by the audio actually playing.
 - JAMP always starts at 5% volume, so it never blasts at launch.
 - On Windows, keyboard media keys (play/pause, next, previous) and headset buttons control JAMP
