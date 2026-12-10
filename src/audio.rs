@@ -309,15 +309,37 @@ struct TrackState {
     frames_played: AtomicU64,
     sample_rate: AtomicU32,
     finished: AtomicBool,
+    /// ReplayGain for this track, as a linear factor (f32 bits); changeable while playing.
+    gain: AtomicU32,
 }
 
 impl TrackState {
-    fn new(rate: u32) -> Arc<TrackState> {
+    fn new(rate: u32, gain_db: f32) -> Arc<TrackState> {
         Arc::new(TrackState {
             frames_played: AtomicU64::new(0),
             sample_rate: AtomicU32::new(rate),
             finished: AtomicBool::new(false),
+            gain: AtomicU32::new(db_to_linear(gain_db).to_bits()),
         })
+    }
+
+    fn set_gain(&self, gain_db: f32) {
+        self.gain.store(db_to_linear(gain_db).to_bits(), Ordering::Relaxed);
+    }
+}
+
+fn db_to_linear(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+/// Scales a chunk by the track's gain; boosts are clamped so they can't wrap around.
+fn apply_gain(buf: &mut [f32], state: &TrackState) {
+    let g = f32::from_bits(state.gain.load(Ordering::Relaxed));
+    if (g - 1.0).abs() < 1e-6 {
+        return;
+    }
+    for s in buf {
+        *s = if g > 1.0 { (*s * g).clamp(-1.0, 1.0) } else { *s * g };
     }
 }
 
@@ -329,6 +351,7 @@ struct Queued {
     /// Set to drop the queued track if the plan changes; it then plays nothing.
     cancel: Arc<AtomicBool>,
     info: StreamInfo,
+    gain_db: f32,
 }
 
 struct StreamSource {
@@ -357,6 +380,7 @@ impl Iterator for StreamSource {
         while self.idx >= self.buf.len() {
             match self.backend.next_chunk() {
                 Some(mut chunk) => {
+                    apply_gain(&mut chunk, &self.state);
                     self.eq.process(&mut chunk);
                     self.buf = chunk;
                     self.idx = 0;
@@ -424,6 +448,8 @@ pub struct Player {
     tap: Arc<Mutex<VecDeque<f32>>>,
     eq: Arc<Eq>,
     next: Option<Queued>,
+    /// ReplayGain of the current track, kept so a seek (which reloads) keeps it.
+    gain_db: f32,
     /// Bumped on every load (including seeks), so the app can tell its preload went stale.
     generation: u64,
     current: Option<PathBuf>,
@@ -444,10 +470,11 @@ impl Player {
             sink: None,
             handle,
             _stream: stream,
-            state: TrackState::new(44_100),
+            state: TrackState::new(44_100, 0.0),
             tap: Arc::new(Mutex::new(VecDeque::with_capacity(TAP_LEN))),
             eq: Eq::new(),
             next: None,
+            gain_db: 0.0,
             generation: 0,
             current: None,
             offset: 0.0,
@@ -458,13 +485,13 @@ impl Player {
         }
     }
 
-    pub fn load(&mut self, path: &Path, start: f64, paused: bool) -> Result<(), String> {
+    pub fn load(&mut self, path: &Path, start: f64, paused: bool, gain_db: f32) -> Result<(), String> {
         self.stop();
         let handle = self.handle.as_ref().ok_or("no audio output device")?;
 
         let (backend, first, channels, rate, via_ffmpeg, position) = open_backend(path, start)?;
 
-        let state = TrackState::new(rate);
+        let state = TrackState::new(rate, gain_db);
         let source = self.source(backend, first, channels, rate, state.clone(), Arc::new(AtomicBool::new(false)));
 
         let sink = Sink::try_new(handle).map_err(|e| e.to_string())?;
@@ -481,6 +508,7 @@ impl Player {
         self.offset = position;
         self.paused = paused;
         self.info = StreamInfo { channels, sample_rate: rate, via_ffmpeg };
+        self.gain_db = gain_db;
         self.last_error = None;
         Ok(())
     }
@@ -494,6 +522,7 @@ impl Player {
         state: Arc<TrackState>,
         cancel: Arc<AtomicBool>,
     ) -> StreamSource {
+        apply_gain(&mut first, &state);
         let mut eq = EqProcessor::new(self.eq.clone(), rate, channels);
         eq.process(&mut first);
         StreamSource {
@@ -515,14 +544,14 @@ impl Player {
     /// Queues `path` to start the instant the current track ends (gapless). Returns false when
     /// it can't be spliced in seamlessly (a different sample rate or channel count), in which
     /// case the app starts it the ordinary way.
-    pub fn preload(&mut self, path: &Path) -> Result<bool, String> {
+    pub fn preload(&mut self, path: &Path, gain_db: f32) -> Result<bool, String> {
         self.cancel_preload();
         let Some(sink) = &self.sink else { return Ok(false) };
         let (backend, first, channels, rate, via_ffmpeg, _) = open_backend(path, 0.0)?;
         if channels != self.info.channels || rate != self.info.sample_rate {
             return Ok(false);
         }
-        let state = TrackState::new(rate);
+        let state = TrackState::new(rate, gain_db);
         let cancel = Arc::new(AtomicBool::new(false));
         sink.append(self.source(backend, first, channels, rate, state.clone(), cancel.clone()));
         self.next = Some(Queued {
@@ -530,6 +559,7 @@ impl Player {
             state,
             cancel,
             info: StreamInfo { channels, sample_rate: rate, via_ffmpeg },
+            gain_db,
         });
         Ok(true)
     }
@@ -561,6 +591,7 @@ impl Player {
         self.current = Some(q.path.clone());
         self.offset = 0.0;
         self.info = q.info;
+        self.gain_db = q.gain_db;
         Some(q.path)
     }
 
@@ -579,7 +610,7 @@ impl Player {
 
     pub fn seek(&mut self, to: f64) {
         if let Some(path) = self.current.clone() {
-            if let Err(e) = self.load(&path, to.max(0.0), self.paused) {
+            if let Err(e) = self.load(&path, to.max(0.0), self.paused, self.gain_db) {
                 self.last_error = Some(e);
             }
         }
@@ -593,6 +624,20 @@ impl Player {
                 sink.play()
             }
             self.paused = paused;
+        }
+    }
+
+    /// ReplayGain for the playing track (applies within one chunk).
+    pub fn set_gain(&mut self, gain_db: f32) {
+        self.gain_db = gain_db;
+        self.state.set_gain(gain_db);
+    }
+
+    /// ReplayGain for the queued next track, e.g. once its tags have been read.
+    pub fn set_preload_gain(&mut self, gain_db: f32) {
+        if let Some(q) = &mut self.next {
+            q.gain_db = gain_db;
+            q.state.set_gain(gain_db);
         }
     }
 
@@ -774,3 +819,50 @@ mod tests {
 }
 
 
+
+#[cfg(test)]
+mod gain_tests {
+    use super::*;
+
+    #[test]
+    fn track_gain_scales_the_stream() {
+        // a 1 s, 1 kHz, half-scale 16-bit WAV written by hand
+        let rate = 44_100u32;
+        let samples: Vec<i16> = (0..rate).map(|i| ((i as f32 * 2.0 * std::f32::consts::PI * 1000.0 / rate as f32).sin() * 16384.0) as i16).collect();
+        let mut wav = Vec::new();
+        let data_len = (samples.len() * 2) as u32;
+        for (tag, v) in [(b"RIFF", 36 + data_len)] {
+            wav.extend_from_slice(tag);
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for s in &samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!("jamp-gain-{}.wav", std::process::id()));
+        std::fs::write(&path, wav).unwrap();
+
+        let rms = |gain_db: f32| {
+            let player = Player::new();
+            let (backend, first, ch, rate, _, _) = open_backend(&path, 0.0).unwrap();
+            let src = player.source(backend, first, ch, rate, TrackState::new(rate, gain_db), Arc::new(AtomicBool::new(false)));
+            let out: Vec<f32> = src.collect();
+            10.0 * (out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32).log10()
+        };
+        let base = rms(0.0);
+        let cut = rms(-6.0) - base;
+        let boost = rms(3.0) - base;
+        let _ = std::fs::remove_file(&path);
+        assert!((cut + 6.0).abs() < 0.05, "-6 dB gain changed level by {cut:.2} dB");
+        assert!((boost - 3.0).abs() < 0.05, "+3 dB gain changed level by {boost:.2} dB");
+    }
+}

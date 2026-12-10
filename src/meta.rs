@@ -20,6 +20,8 @@ pub struct TrackMeta {
     pub codec: String,
     /// Did lofty actually find tags, or are title/artist guessed from the file name?
     pub tagged: bool,
+    #[serde(default)]
+    pub replaygain: crate::replaygain::Info,
 }
 
 impl TrackMeta {
@@ -89,7 +91,28 @@ pub fn read_meta(path: &Path) -> TrackMeta {
         meta.year = tag.year();
         meta.track_no = tag.track();
     }
+    meta.replaygain = read_replaygain(&file);
     meta
+}
+
+/// ReplayGain values from whichever of the file's tags carries them.
+fn read_replaygain(file: &lofty::file::TaggedFile) -> crate::replaygain::Info {
+    use crate::replaygain::{parse_gain, parse_peak, parse_r128};
+    let find = |key: ItemKey| file.tags().iter().find_map(|t| t.get_string(&key).map(str::to_string));
+    let mut info = crate::replaygain::Info {
+        track_gain: find(ItemKey::ReplayGainTrackGain).as_deref().and_then(parse_gain),
+        track_peak: find(ItemKey::ReplayGainTrackPeak).as_deref().and_then(parse_peak),
+        album_gain: find(ItemKey::ReplayGainAlbumGain).as_deref().and_then(parse_gain),
+        album_peak: find(ItemKey::ReplayGainAlbumPeak).as_deref().and_then(parse_peak),
+    };
+    // Opus uses R128_* (no peaks); only used when the REPLAYGAIN_* tags are absent.
+    if info.track_gain.is_none() {
+        info.track_gain = find(ItemKey::Unknown("R128_TRACK_GAIN".into())).as_deref().and_then(parse_r128);
+    }
+    if info.album_gain.is_none() {
+        info.album_gain = find(ItemKey::Unknown("R128_ALBUM_GAIN".into())).as_deref().and_then(parse_r128);
+    }
+    info
 }
 
 /// Cover art embedded in the file itself (front cover preferred).
@@ -145,3 +168,4 @@ pub fn folder_cover(path: &Path) -> Option<Vec<u8>> {
         })
         .and_then(|p| std::fs::read(p).ok())
 }
+

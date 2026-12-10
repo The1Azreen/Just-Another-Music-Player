@@ -9,6 +9,7 @@ mod lyrics;
 mod media;
 mod meta;
 mod online;
+mod replaygain;
 mod skins;
 #[cfg(windows)]
 mod taskbar;

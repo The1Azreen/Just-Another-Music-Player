@@ -37,6 +37,9 @@ pub fn now_playing(ui: &mut Ui, np: &NowPlaying, cover_src: Option<&str>) {
         if let Some(c) = m.channels {
             tech.push(if c == 1 { "mono".into() } else if c == 2 { "stereo".into() } else { format!("{c} ch") });
         }
+        if let Some(g) = m.replaygain.track_gain.or(m.replaygain.album_gain) {
+            tech.push(format!("RG {g:+.1} dB"));
+        }
         if np.info.via_ffmpeg {
             tech.push("via ffmpeg".into());
         }

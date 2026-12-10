@@ -8,6 +8,7 @@ use egui::{Align2, Color32, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind
 use crate::audio::{self, Player};
 use crate::discord;
 use crate::eq::{self, EqSettings};
+use crate::replaygain::{self, Mode as RgMode};
 use crate::lyrics::Lyrics;
 use crate::meta::{self, TrackMeta};
 use crate::online::{self, Extras, Origin};
@@ -49,6 +50,7 @@ struct Saved {
     /// Last un-maximized window size, in points.
     window_size: Option<[f32; 2]>,
     eq: EqSettings,
+    replaygain: replaygain::Settings,
     maximized: bool,
 }
 
@@ -67,6 +69,7 @@ impl Default for Saved {
             discord_client_id: String::new(),
             window_size: None,
             eq: EqSettings::default(),
+            replaygain: replaygain::Settings::default(),
             maximized: false,
         }
     }
@@ -104,6 +107,7 @@ pub struct App {
     show_settings: bool,
     show_eq: bool,
     eq: EqSettings,
+    replaygain: replaygain::Settings,
     window_size: Option<Vec2>,
     maximized: bool,
     /// Applied on the first frame, once the window exists on the right monitor.
@@ -215,6 +219,7 @@ impl App {
             show_settings: opts.open_settings,
             show_eq: opts.open_eq,
             eq: saved.eq,
+            replaygain: saved.replaygain,
             window_size: saved.window_size.map(Vec2::from),
             maximized: saved.maximized,
             restore_window: Some((saved.window_size, saved.maximized)),
@@ -401,7 +406,7 @@ impl App {
     /// Loads a track; false (with the reason in the status line) if it can't be played.
     fn load_index(&mut self, idx: usize, paused: bool, ctx: &egui::Context) -> bool {
         let Some(path) = self.playlist.get(idx).cloned() else { return false };
-        if let Err(e) = self.player.load(&path, 0.0, paused) {
+        if let Err(e) = self.player.load(&path, 0.0, paused, self.rg_gain(idx)) {
             self.set_status(e);
             return false;
         }
@@ -509,6 +514,12 @@ impl App {
         }
     }
 
+    /// ReplayGain to apply to a playlist entry, in dB.
+    fn rg_gain(&self, idx: usize) -> f32 {
+        let info = self.meta_of(idx).map(|m| m.replaygain).unwrap_or_default();
+        replaygain::gain_db(&info, &self.replaygain)
+    }
+
     /// Marks a track as played for this shuffle round.
     fn consume(&mut self, idx: usize) {
         if self.shuffle_forward.last() == Some(&idx) {
@@ -559,7 +570,7 @@ impl App {
         self.preload_gen = Some(generation);
         let Some(i) = self.upcoming(false) else { return };
         let Some(path) = self.playlist.get(i).cloned() else { return };
-        if let Ok(true) = self.player.preload(&path) {
+        if let Ok(true) = self.player.preload(&path, self.rg_gain(i)) {
             self.preloaded = Some(i);
         }
     }
@@ -667,6 +678,14 @@ impl App {
 
     fn pump(&mut self, ctx: &egui::Context) {
         while let Ok((path, m)) = self.meta_rx.try_recv() {
+            // Tags for a playing / queued track arrived after it started: fix its loudness.
+            let gain = replaygain::gain_db(&m.replaygain, &self.replaygain);
+            if self.current.and_then(|i| self.playlist.get(i)) == Some(&path) {
+                self.player.set_gain(gain);
+            }
+            if self.preloaded.and_then(|i| self.playlist.get(i)) == Some(&path) {
+                self.player.set_preload_gain(gain);
+            }
             // The window title was set from the file name; give it the real tags once known.
             if self.current.and_then(|i| self.playlist.get(i)) == Some(&path) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} — JAMP", m.display_title())));
@@ -1104,6 +1123,39 @@ impl App {
                 heading(ui, "Look");
                 if ui.checkbox(&mut self.glow, "Neon glow (HDR-style bloom)").changed() {
                     set_glow(self.glow);
+                }
+
+                heading(ui, "ReplayGain");
+                let before = self.replaygain.clone();
+                let rg = &mut self.replaygain;
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut rg.mode, RgMode::Off, "Off");
+                    ui.radio_value(&mut rg.mode, RgMode::Track, "Track")
+                        .on_hover_text("Every song at the same loudness.");
+                    ui.radio_value(&mut rg.mode, RgMode::Album, "Album")
+                        .on_hover_text("Albums keep their own dynamics: quiet tracks stay quieter.");
+                });
+                ui.add_enabled_ui(rg.mode != RgMode::Off, |ui| {
+                    ui.add(egui::Slider::new(&mut rg.preamp_db, -15.0..=15.0).step_by(0.5).suffix(" dB").text("Preamp"));
+                    ui.add(egui::Slider::new(&mut rg.untagged_db, -15.0..=15.0).step_by(0.5).suffix(" dB").text("Files without tags"));
+                    ui.checkbox(&mut rg.prevent_clipping, "Prevent clipping (uses the stored peak)");
+                });
+                let now = match self.current.and_then(|i| self.meta_of(i)) {
+                    Some(m) if self.replaygain.mode == RgMode::Off => format!("Off · this track has {}", rg_summary(&m.replaygain)),
+                    Some(m) => format!(
+                        "This track: {:+.1} dB ({})",
+                        replaygain::gain_db(&m.replaygain, &self.replaygain),
+                        rg_summary(&m.replaygain)
+                    ),
+                    None => "Nothing playing".into(),
+                };
+                ui.label(RichText::new(now).small().color(DIM));
+                if self.replaygain != before {
+                    if let Some(i) = self.current {
+                        let g = self.rg_gain(i);
+                        self.player.set_gain(g);
+                    }
+                    self.replan();
                 }
 
                 heading(ui, "Lyrics & covers");
@@ -1667,6 +1719,7 @@ impl eframe::App for App {
             discord: self.discord,
             discord_client_id: self.discord_client_id.clone(),
             eq: self.eq.clone(),
+            replaygain: self.replaygain.clone(),
             window_size: self.window_size.map(|s| [s.x, s.y]),
             maximized: self.maximized,
         };
@@ -1793,6 +1846,15 @@ fn eq_curve(ui: &mut Ui, eq: &EqSettings, rate: u32) {
     p.add(egui::Shape::line(points, Stroke::new(2.0f32, color)));
     p.text(rect.left_top() + Vec2::new(4.0, 2.0), Align2::LEFT_TOP, "+15 dB", pixel(11.0), DIM);
     p.text(rect.left_bottom() + Vec2::new(4.0, -14.0), Align2::LEFT_BOTTOM, "-15 dB", pixel(11.0), DIM);
+}
+
+fn rg_summary(info: &replaygain::Info) -> String {
+    match (info.track_gain, info.album_gain) {
+        (None, None) => "no ReplayGain tags".into(),
+        (Some(t), None) => format!("track {t:+.2} dB"),
+        (None, Some(a)) => format!("album {a:+.2} dB"),
+        (Some(t), Some(a)) => format!("track {t:+.2} dB, album {a:+.2} dB"),
+    }
 }
 
 fn vline(ui: &mut Ui) {

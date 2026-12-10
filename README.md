@@ -48,6 +48,8 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
 - **Gapless playback**: the next track is queued shortly before the current one ends and
   starts the instant it finishes, so live albums and DJ mixes play without breaks. (Applies
   between tracks with the same sample rate and channel count; others change over normally.)
+- **ReplayGain**: tracks play at a consistent loudness using the gain stored in their tags
+  (track or album mode, with clipping protection). See [ReplayGain](#replaygain).
 - **10-band equalizer** with presets, a live response curve and clipping protection (see
   [Equalizer](#equalizer)).
 - **Shuffle without repeats**: every track plays once before any repeats, a new round never
@@ -168,6 +170,22 @@ Open **Settings** from the top-right of the window.
   track's lyrics and cover.
 - **Discord**: show what you're listening to on your Discord profile (see below).
 - **Playlist**: clear the playlist, and check whether ffmpeg was found.
+
+### ReplayGain
+
+Many taggers and rippers store a loudness correction in each file so every song plays at about
+the same volume. JAMP reads these tags (`REPLAYGAIN_*` in FLAC, Ogg, MP3, M4A and APE files,
+and `R128_*` in Opus files) and applies them. Configure it under **Settings › ReplayGain**:
+
+- **Track** (default): every song at the same loudness. **Album**: whole albums are adjusted
+  together, so quiet tracks stay quieter than loud ones. **Off**: play files as they are.
+- **Preamp**: raises or lowers all tagged files.
+- **Files without tags**: the gain for files that have no ReplayGain data.
+- **Prevent clipping**: uses the stored peak so a boost never pushes the audio past full scale.
+
+The Settings window shows the gain used for the playing track, and the Modern skin lists it
+next to the format details. JAMP doesn't calculate ReplayGain itself; tools such as foobar2000,
+MusicBrainz Picard or `loudgain` can add the tags to files that lack them.
 
 ### Equalizer
 
