@@ -42,6 +42,7 @@ jamp [FILES/FOLDERS/PLAYLISTS...] [options]
   --fresh                                  ignore and don't save the previous session
   --settings                               open the settings window at start
   --eq                                     open the equalizer at start
+  --mini                                   start as the mini player
   --screenshot-dir <dir>                   screenshot every skin into <dir> and quit
   -h, --help                               this text";
 
@@ -56,6 +57,7 @@ fn main() -> eframe::Result {
             "--fresh" => opts.fresh = true,
             "--settings" => opts.open_settings = true,
             "--eq" => opts.open_eq = true,
+            "--mini" => opts.mini = true,
             "--screenshot-dir" => opts.screenshot_dir = args.next().map(PathBuf::from),
             "--size" => {
                 if let Some((w, h)) = args.next().as_deref().and_then(|s| s.split_once('x')) {

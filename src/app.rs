@@ -18,6 +18,7 @@ use crate::theme::*;
 const BANDS: usize = 32;
 const ROW_H: f32 = 20.0;
 const STARTUP_VOLUME: f32 = 0.05;
+const MINI_SIZE: Vec2 = Vec2::new(440.0, 160.0);
 /// Queue the next track this long before the current one ends, for gapless playback.
 const PRELOAD_SECS: f64 = 12.0;
 
@@ -32,6 +33,7 @@ pub struct Options {
     pub fresh: bool,
     pub open_settings: bool,
     pub open_eq: bool,
+    pub mini: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -51,6 +53,8 @@ struct Saved {
     window_size: Option<[f32; 2]>,
     eq: EqSettings,
     replaygain: replaygain::Settings,
+    mini: bool,
+    mini_on_top: bool,
     maximized: bool,
 }
 
@@ -70,6 +74,8 @@ impl Default for Saved {
             window_size: None,
             eq: EqSettings::default(),
             replaygain: replaygain::Settings::default(),
+            mini: false,
+            mini_on_top: true,
             maximized: false,
         }
     }
@@ -107,7 +113,11 @@ pub struct App {
     show_settings: bool,
     show_eq: bool,
     eq: EqSettings,
+    /// Open in mini mode once the window exists (last session ended in it, or --mini).
+    start_mini: bool,
     replaygain: replaygain::Settings,
+    mini: bool,
+    mini_on_top: bool,
     window_size: Option<Vec2>,
     maximized: bool,
     /// Applied on the first frame, once the window exists on the right monitor.
@@ -220,6 +230,9 @@ impl App {
             show_eq: opts.open_eq,
             eq: saved.eq,
             replaygain: saved.replaygain,
+            mini: false,
+            mini_on_top: saved.mini_on_top,
+            start_mini: saved.mini || opts.mini,
             window_size: saved.window_size.map(Vec2::from),
             maximized: saved.maximized,
             restore_window: Some((saved.window_size, saved.maximized)),
@@ -805,6 +818,7 @@ impl App {
             return;
         }
         let mut acts = Vec::new();
+        let mut toggle_mini = false;
         ctx.input(|i| {
             if i.key_pressed(Key::Space) {
                 acts.push(Action::Toggle);
@@ -827,12 +841,18 @@ impl App {
             if i.key_pressed(Key::B) {
                 acts.push(Action::Prev);
             }
+            if i.modifiers.command && i.key_pressed(Key::M) {
+                toggle_mini = true;
+            }
             if i.modifiers.command && i.key_pressed(Key::O) {
                 acts.push(Action::Open);
             }
         });
         for a in acts {
             self.act(a, ctx);
+        }
+        if toggle_mini {
+            self.toggle_mini(ctx);
         }
         if ctx.input(|i| i.key_pressed(Key::Delete)) {
             if let Some(s) = self.selected {
@@ -905,6 +925,9 @@ impl App {
                 if ui.add(egui::Button::new("Settings").selected(self.show_settings)).clicked() {
                     self.show_settings = !self.show_settings;
                 }
+                if ui.button("Mini").on_hover_text("Mini player (Ctrl+M)").clicked() {
+                    self.toggle_mini(&ui.ctx().clone());
+                }
                 let eq_label = if self.eq.enabled { RichText::new("EQ").color(MAGENTA) } else { RichText::new("EQ") };
                 if ui.add(egui::Button::new(eq_label).selected(self.show_eq)).on_hover_text("Equalizer").clicked() {
                     self.show_eq = !self.show_eq;
@@ -942,10 +965,15 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.to_pos2()));
                 }
             }
-            if maximized {
+            if std::mem::take(&mut self.start_mini) {
+                self.enter_mini(ctx);
+            } else if maximized {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
             return;
+        }
+        if self.mini {
+            return; // keep the full player's size and maximized state for when we leave
         }
         let (maximized, minimized, inner) = ctx.input(|i| {
             let v = i.viewport();
@@ -1102,6 +1130,265 @@ impl App {
             self.eq = eq;
         }
         self.show_eq = open;
+    }
+
+    /// The normal layout: header, taskbar and the current skin's panels.
+    fn full_view(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("header").frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6))).show(ctx, |ui| self.header(ui));
+
+        egui::TopBottomPanel::bottom("taskbar")
+            .exact_height(40.0)
+            .frame(egui::Frame::new().fill(MAGENTA).inner_margin(egui::Margin::symmetric(6, 4)))
+            .show(ctx, |ui| {
+                let r = ui.max_rect().expand2(Vec2::new(6.0, 4.0));
+                ui.painter().line_segment([r.left_top(), r.right_top()], Stroke::new(2.0f32, WHITE));
+                self.taskbar(ui, ctx);
+            });
+
+        let pad = egui::Frame::new().inner_margin(egui::Margin::same(10));
+        let mut acts = Vec::new();
+        match self.skin {
+            Skin::Modern => {
+                egui::SidePanel::left("np").resizable(true).default_width(300.0).width_range(220.0..=480.0).frame(pad).show(ctx, |ui| {
+                    let src = self.cover.as_ref().map(|(_, o)| o.label());
+                    window(ui, "Now Playing", |ui| skins::modern::now_playing(ui, &self.now_playing(), src));
+                    ui.add_space(12.0);
+                    window(ui, "Lyrics", |ui| self.lyrics_view(ui));
+                });
+                egui::CentralPanel::default().frame(pad).show(ctx, |ui| {
+                    window(ui, "Playlist", |ui| self.playlist_view(ui, ctx, false));
+                });
+            }
+            Skin::Amp => {
+                egui::SidePanel::right("lyrics").resizable(true).default_width(320.0).frame(pad).show(ctx, |ui| {
+                    window(ui, "Lyrics", |ui| self.lyrics_view(ui));
+                });
+                egui::CentralPanel::default().frame(pad).show(ctx, |ui| {
+                    let avail = ui.available_rect_before_wrap();
+                    let scale = (avail.width() / skins::amp::BASE.x).min(avail.height() * 0.45 / skins::amp::BASE.y).max(1.0);
+                    let size = skins::amp::BASE * scale;
+                    let rect = Rect::from_min_size(Pos2::new(avail.center().x - size.x / 2.0, avail.top()), size);
+                    let np = self.now_playing();
+                    acts = skins::amp::draw(ui, rect, &np);
+                    ui.add_space(14.0);
+                    let below = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() + 14.0), Pos2::new(rect.right(), avail.bottom()));
+                    if self.amp_playlist {
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(below));
+                        window(&mut child, "Playlist Editor", |ui| self.playlist_view(ui, ctx, true));
+                    }
+                });
+            }
+            device => {
+                egui::SidePanel::right("side").resizable(true).default_width(360.0).width_range(260.0..=560.0).frame(pad).show(ctx, |ui| {
+                    let title = if self.right_tab_lyrics { "Lyrics" } else { "Playlist" };
+                    window(ui, title, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.right_tab_lyrics, false, "Playlist");
+                            ui.selectable_value(&mut self.right_tab_lyrics, true, "Lyrics");
+                        });
+                        ui.separator();
+                        if self.right_tab_lyrics {
+                            self.lyrics_view(ui);
+                        } else {
+                            self.playlist_view(ui, ctx, true);
+                        }
+                    });
+                });
+                egui::CentralPanel::default().frame(pad).show(ctx, |ui| {
+                    let name = match device {
+                        Skin::Cd => "CD Player",
+                        Skin::Mp3 => "MP3 Player",
+                        Skin::Vinyl => "Turntable",
+                        _ => "Cassette Deck",
+                    };
+                    window(ui, name, |ui| {
+                        let np = self.now_playing();
+                        let line = np.current_lyric().map(str::to_string);
+                        let h = ui.available_height() - if line.is_some() { 30.0 } else { 0.0 };
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h.max(200.0)), Sense::hover());
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                        acts = match device {
+                            Skin::Cd => skins::cd::draw(&mut child, &np),
+                            Skin::Mp3 => skins::mp3::draw(&mut child, &np),
+                            Skin::Vinyl => skins::vinyl::draw(&mut child, &np),
+                            _ => skins::cassette::draw(&mut child, &np),
+                        };
+                        if let Some(l) = line {
+                            ui.vertical_centered(|ui| ui.label(RichText::new(l).font(bold(18.0)).color(TEAL)));
+                        }
+                    });
+                });
+            }
+        }
+        for a in acts {
+            self.act(a, ctx);
+        }
+    }
+
+    /// Compact always-on-top player: cover, title, seek bar and transport in one strip.
+    fn mini_view(&mut self, ctx: &egui::Context) {
+        let mut acts = Vec::new();
+        let mut restore = false;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(PURPLE).stroke(Stroke::new(2.0f32, YELLOW)).inner_margin(4))
+            .show(ctx, |ui| {
+                // Title strip: drag to move the window, double-click for the full player.
+                let (bar, bar_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click_and_drag());
+                if bar_resp.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                restore |= bar_resp.double_clicked();
+                {
+                    let p = ui.painter();
+                    p.rect_filled(bar, 0.0, PURPLE);
+                    p.rect_stroke(bar, 0.0, Stroke::new(2.0f32, YELLOW), StrokeKind::Inside);
+                    p.text(bar.left_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, "JAMP", bold(16.0), YELLOW);
+                    p.text(bar.left_center() + Vec2::new(58.0, 1.0), Align2::LEFT_CENTER, "mini", pixel(12.0), DIM);
+                }
+                // close, restore, pin (right to left)
+                for (i, tip) in ["Close", "Full player (Ctrl+M)", "Keep on top"].into_iter().enumerate() {
+                    let r = Rect::from_center_size(Pos2::new(bar.right() - 14.0 - i as f32 * 20.0, bar.center().y), Vec2::splat(16.0));
+                    let resp = ui.interact(r, ui.id().with(("mini-btn", i)), Sense::click()).on_hover_text(tip);
+                    let p = ui.painter();
+                    let fg = if resp.hovered() { TEAL } else { YELLOW };
+                    p.rect_filled(r, 1.0, if resp.hovered() { INDIGO } else { INK });
+                    p.rect_stroke(r, 1.0, Stroke::new(1.0f32, fg), StrokeKind::Inside);
+                    let c = r.center();
+                    match i {
+                        0 => {
+                            for d in [Vec2::new(4.0, 4.0), Vec2::new(4.0, -4.0)] {
+                                p.line_segment([c - d, c + d], Stroke::new(1.5f32, fg));
+                            }
+                        }
+                        1 => {
+                            p.rect_stroke(Rect::from_center_size(c, Vec2::new(9.0, 7.0)), 0.0, Stroke::new(1.5f32, fg), StrokeKind::Middle);
+                        }
+                        _ => {
+                            p.circle_filled(c, 3.5, if self.mini_on_top { MAGENTA } else { Color32::from_gray(60) });
+                        }
+                    }
+                    if resp.clicked() {
+                        match i {
+                            0 => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                            1 => restore = true,
+                            _ => {
+                                self.mini_on_top = !self.mini_on_top;
+                                let level = if self.mini_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+                                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+                            }
+                        }
+                    }
+                }
+                ui.add_space(3.0);
+
+                egui::Frame::new().fill(INK).stroke(Stroke::new(2.0f32, YELLOW)).inner_margin(6).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let np = self.now_playing();
+                    ui.horizontal_top(|ui| {
+                        let (art, _) = ui.allocate_exact_size(Vec2::splat(84.0), Sense::hover());
+                        skins::cover_or_placeholder(ui.painter(), art, np.cover);
+                        ui.painter().rect_stroke(art, 0.0, Stroke::new(1.0f32, YELLOW), StrokeKind::Outside);
+                        glow_rect(ui.painter(), art, 0.0, TEAL, 4.0);
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            let w = ui.available_width();
+                            let (t, _) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
+                            skins::marquee(ui.painter(), t, &np.title(), bold(16.0), YELLOW, np.time);
+                            let (a, _) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::hover());
+                            skins::marquee(ui.painter(), a, &np.artist(), pixel(14.0), TEAL, np.time);
+
+                            // seek rail with the time beside it
+                            let (row, _) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::hover());
+                            let time = format!("{} / {}", fmt_time(np.pos), fmt_time(np.dur));
+                            let rail = Rect::from_min_max(
+                                Pos2::new(row.left() + 2.0, row.center().y - 3.0),
+                                Pos2::new(row.right() - 86.0, row.center().y + 3.0),
+                            );
+                            if let Some(f) = skins::seek_rail(ui, rail, np.progress(), INDIGO, YELLOW, WHITE) {
+                                acts.push(Action::Seek(f as f64 * np.dur));
+                            }
+                            ui.painter().text(row.right_center(), Align2::RIGHT_CENTER, time, pixel(12.0), TEAL);
+
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let size = Vec2::new(26.0, 22.0);
+                                let play = if np.playing { Icon::Pause } else { Icon::Play };
+                                for (icon, act, lit) in [
+                                    (Icon::Prev, Action::Prev, false),
+                                    (play, Action::Toggle, false),
+                                    (Icon::Next, Action::Next, false),
+                                    (Icon::Shuffle, Action::Shuffle, np.shuffle),
+                                    (if np.repeat == Repeat::One { Icon::RepeatOne } else { Icon::Repeat }, Action::Repeat, np.repeat != Repeat::Off),
+                                ] {
+                                    if skins::icon_button(ui, size, icon, lit).clicked() {
+                                        acts.push(act);
+                                    }
+                                }
+                                let (vr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 2.0, 22.0), Sense::hover());
+                                let vr = Rect::from_center_size(vr.center(), Vec2::new(vr.width() - 6.0, 5.0));
+                                if let Some(v) = skins::seek_rail(ui, vr, np.volume, INDIGO, TEAL, WHITE) {
+                                    acts.push(Action::Volume(v));
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let (sp, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 10.0), Sense::hover());
+                    skins::spectrum_bars(ui.painter(), sp, np.bars, np.peaks, 64, INDIGO, TEAL, MAGENTA);
+                });
+            });
+        for a in acts {
+            self.act(a, ctx);
+        }
+        if restore {
+            self.exit_mini(ctx);
+        }
+    }
+
+    fn toggle_mini(&mut self, ctx: &egui::Context) {
+        if self.mini {
+            self.exit_mini(ctx);
+        } else {
+            self.enter_mini(ctx);
+        }
+    }
+
+    fn enter_mini(&mut self, ctx: &egui::Context) {
+        if self.mini {
+            return;
+        }
+        use egui::ViewportCommand as V;
+        self.mini = true;
+        self.show_settings = false;
+        self.show_eq = false;
+        if self.maximized {
+            ctx.send_viewport_cmd(V::Maximized(false));
+        }
+        ctx.send_viewport_cmd(V::Decorations(false));
+        ctx.send_viewport_cmd(V::Resizable(false));
+        ctx.send_viewport_cmd(V::MinInnerSize(MINI_SIZE));
+        ctx.send_viewport_cmd(V::InnerSize(MINI_SIZE));
+        if self.mini_on_top {
+            ctx.send_viewport_cmd(V::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        }
+    }
+
+    /// Back to the full player at its previous size (or maximized, if it was).
+    fn exit_mini(&mut self, ctx: &egui::Context) {
+        if !self.mini {
+            return;
+        }
+        use egui::ViewportCommand as V;
+        self.mini = false;
+        ctx.send_viewport_cmd(V::WindowLevel(egui::WindowLevel::Normal));
+        ctx.send_viewport_cmd(V::Decorations(true));
+        ctx.send_viewport_cmd(V::Resizable(true));
+        ctx.send_viewport_cmd(V::MinInnerSize(Vec2::new(860.0, 560.0)));
+        ctx.send_viewport_cmd(V::InnerSize(self.window_size.unwrap_or(Vec2::new(1200.0, 760.0))));
+        if self.maximized {
+            ctx.send_viewport_cmd(V::Maximized(true));
+        }
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -1588,94 +1875,10 @@ impl eframe::App for App {
         // the whole window is the night sky
         paint_night_sky(&ctx.layer_painter(egui::LayerId::background()), ctx.screen_rect(), now);
 
-        egui::TopBottomPanel::top("header").frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6))).show(ctx, |ui| self.header(ui));
-
-        egui::TopBottomPanel::bottom("taskbar")
-            .exact_height(40.0)
-            .frame(egui::Frame::new().fill(MAGENTA).inner_margin(egui::Margin::symmetric(6, 4)))
-            .show(ctx, |ui| {
-                let r = ui.max_rect().expand2(Vec2::new(6.0, 4.0));
-                ui.painter().line_segment([r.left_top(), r.right_top()], Stroke::new(2.0f32, WHITE));
-                self.taskbar(ui, ctx);
-            });
-
-        let pad = egui::Frame::new().inner_margin(egui::Margin::same(10));
-        let mut acts = Vec::new();
-        match self.skin {
-            Skin::Modern => {
-                egui::SidePanel::left("np").resizable(true).default_width(300.0).width_range(220.0..=480.0).frame(pad).show(ctx, |ui| {
-                    let src = self.cover.as_ref().map(|(_, o)| o.label());
-                    window(ui, "Now Playing", |ui| skins::modern::now_playing(ui, &self.now_playing(), src));
-                    ui.add_space(12.0);
-                    window(ui, "Lyrics", |ui| self.lyrics_view(ui));
-                });
-                egui::CentralPanel::default().frame(pad).show(ctx, |ui| {
-                    window(ui, "Playlist", |ui| self.playlist_view(ui, ctx, false));
-                });
-            }
-            Skin::Amp => {
-                egui::SidePanel::right("lyrics").resizable(true).default_width(320.0).frame(pad).show(ctx, |ui| {
-                    window(ui, "Lyrics", |ui| self.lyrics_view(ui));
-                });
-                egui::CentralPanel::default().frame(pad).show(ctx, |ui| {
-                    let avail = ui.available_rect_before_wrap();
-                    let scale = (avail.width() / skins::amp::BASE.x).min(avail.height() * 0.45 / skins::amp::BASE.y).max(1.0);
-                    let size = skins::amp::BASE * scale;
-                    let rect = Rect::from_min_size(Pos2::new(avail.center().x - size.x / 2.0, avail.top()), size);
-                    let np = self.now_playing();
-                    acts = skins::amp::draw(ui, rect, &np);
-                    ui.add_space(14.0);
-                    let below = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() + 14.0), Pos2::new(rect.right(), avail.bottom()));
-                    if self.amp_playlist {
-                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(below));
-                        window(&mut child, "Playlist Editor", |ui| self.playlist_view(ui, ctx, true));
-                    }
-                });
-            }
-            device => {
-                egui::SidePanel::right("side").resizable(true).default_width(360.0).width_range(260.0..=560.0).frame(pad).show(ctx, |ui| {
-                    let title = if self.right_tab_lyrics { "Lyrics" } else { "Playlist" };
-                    window(ui, title, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.right_tab_lyrics, false, "Playlist");
-                            ui.selectable_value(&mut self.right_tab_lyrics, true, "Lyrics");
-                        });
-                        ui.separator();
-                        if self.right_tab_lyrics {
-                            self.lyrics_view(ui);
-                        } else {
-                            self.playlist_view(ui, ctx, true);
-                        }
-                    });
-                });
-                egui::CentralPanel::default().frame(pad).show(ctx, |ui| {
-                    let name = match device {
-                        Skin::Cd => "CD Player",
-                        Skin::Mp3 => "MP3 Player",
-                        Skin::Vinyl => "Turntable",
-                        _ => "Cassette Deck",
-                    };
-                    window(ui, name, |ui| {
-                        let np = self.now_playing();
-                        let line = np.current_lyric().map(str::to_string);
-                        let h = ui.available_height() - if line.is_some() { 30.0 } else { 0.0 };
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h.max(200.0)), Sense::hover());
-                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                        acts = match device {
-                            Skin::Cd => skins::cd::draw(&mut child, &np),
-                            Skin::Mp3 => skins::mp3::draw(&mut child, &np),
-                            Skin::Vinyl => skins::vinyl::draw(&mut child, &np),
-                            _ => skins::cassette::draw(&mut child, &np),
-                        };
-                        if let Some(l) = line {
-                            ui.vertical_centered(|ui| ui.label(RichText::new(l).font(bold(18.0)).color(TEAL)));
-                        }
-                    });
-                });
-            }
-        }
-        for a in acts {
-            self.act(a, ctx);
+        if self.mini {
+            self.mini_view(ctx);
+        } else {
+            self.full_view(ctx);
         }
 
         if let Some((msg, until)) = &self.status {
@@ -1720,6 +1923,8 @@ impl eframe::App for App {
             discord_client_id: self.discord_client_id.clone(),
             eq: self.eq.clone(),
             replaygain: self.replaygain.clone(),
+            mini: self.mini,
+            mini_on_top: self.mini_on_top,
             window_size: self.window_size.map(|s| [s.x, s.y]),
             maximized: self.maximized,
         };

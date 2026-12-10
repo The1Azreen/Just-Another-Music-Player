@@ -48,6 +48,7 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
 - **Gapless playback**: the next track is queued shortly before the current one ends and
   starts the instant it finishes, so live albums and DJ mixes play without breaks. (Applies
   between tracks with the same sample rate and channel count; others change over normally.)
+- **Mini player**: a small always-on-top strip with cover, title, seek bar and controls.
 - **ReplayGain**: tracks play at a consistent loudness using the gain stored in their tags
   (track or album mode, with clipping protection). See [ReplayGain](#replaygain).
 - **10-band equalizer** with presets, a live response curve and clipping protection (see
@@ -158,6 +159,7 @@ JAMP will then use that `jamp-data` folder for all of its data.
 | Enter | Play the selected track |
 | Delete | Remove the selected track |
 | Ctrl+O | Open files |
+| Ctrl+M | Mini player on / off |
 
 ### Settings
 
@@ -170,6 +172,17 @@ Open **Settings** from the top-right of the window.
   track's lyrics and cover.
 - **Discord**: show what you're listening to on your Discord profile (see below).
 - **Playlist**: clear the playlist, and check whether ffmpeg was found.
+
+### Mini player
+
+Click **Mini** at the top of the window (or press **Ctrl+M**) to shrink JAMP into a small
+always-on-top player with the cover, title and artist, a seek bar, previous / play / next,
+shuffle, repeat, volume and a live spectrum.
+
+- Drag the strip at the top to move it.
+- The pin button turns always-on-top on or off; the square button (or double-clicking the strip,
+  or Ctrl+M) returns to the full player at its previous size.
+- If you close JAMP in mini mode, it opens that way next time.
 
 ### ReplayGain
 
@@ -235,6 +248,7 @@ jamp [FILES/FOLDERS/PLAYLISTS...] [options]
   --fresh                                  ignore and don't save the previous session
   --settings                               open the settings window at start
   --eq                                     open the equalizer at start
+  --mini                                   start as the mini player
   --screenshot-dir <dir>                   screenshot every skin into <dir> and quit
 ```
 
