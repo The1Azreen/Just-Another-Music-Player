@@ -108,19 +108,20 @@ pub fn draw(ui: &mut Ui, rect: Rect, np: &NowPlaying) -> Vec<Action> {
     p.text(at(212.0, 40.0, 1.0, 10.0).left_center(), Align2::LEFT_CENTER, "mono", small.clone(), lit(!stereo));
     p.text(at(236.0, 40.0, 1.0, 10.0).left_center(), Align2::LEFT_CENTER, "stereo", small.clone(), lit(stereo));
 
-    // volume + balance
-    let vol = at(108.0, 58.0, 66.0, 6.0);
+    // volume (every control on this panel does something; no decorative look-alikes)
+    let vol = at(108.0, 58.0, 106.0, 6.0);
     if let Some(f) = seek_rail(ui, vol, np.volume, Color32::BLACK, lerp_color(Color32::from_rgb(0x2b, 0x9a, 0xb0), MAGENTA, np.volume), YELLOW) {
         actions.push(Action::Volume(f));
     }
-    let bal = at(178.0, 58.0, 36.0, 6.0);
-    p.rect_filled(bal, 3.0 * s, Color32::BLACK);
-    p.circle_filled(bal.center(), 3.5 * s, YELLOW);
-    for (x, lbl) in [(219.0, "EQ"), (243.0, "PL")] {
-        let b = at(x, 57.0, 22.0, 9.0);
-        p.rect_filled(b, 0.0, INK);
-        p.rect_stroke(b, 0.0, Stroke::new(1.0f32, YELLOW), StrokeKind::Inside);
-        p.text(b.center(), Align2::CENTER_CENTER, lbl, small.clone(), if lbl == "PL" { LCD_ON } else { DIM });
+    // PL: show / hide the playlist editor under the amp
+    let pl = at(219.0, 57.0, 46.0, 9.0);
+    let pl_resp = hotspot(ui, pl, "amp-pl");
+    p.rect_filled(pl, 0.0, if pl_resp.hovered() { INDIGO } else { INK });
+    p.rect_stroke(pl, 0.0, Stroke::new(1.0f32, YELLOW), StrokeKind::Inside);
+    p.circle_filled(pl.left_center() + Vec2::new(4.0 * s, 0.0), 1.8 * s, if np.playlist_visible { MAGENTA } else { LCD_OFF });
+    p.text(pl.center() + Vec2::new(3.0 * s, 0.0), Align2::CENTER_CENTER, "PLAYLIST", small.clone(), if np.playlist_visible { LCD_ON } else { DIM });
+    if pl_resp.clicked() {
+        actions.push(Action::TogglePlaylist);
     }
 
     // seek

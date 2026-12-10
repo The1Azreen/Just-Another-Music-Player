@@ -105,6 +105,20 @@ pub struct App {
     thumbbar: Option<crate::taskbar::Thumbbar>,
     #[cfg(windows)]
     thumbbar_tried: bool,
+    #[cfg(windows)]
+    media: Option<crate::media::Media>,
+    /// The current cover as a PNG on disk, for the Windows media card.
+    art_file: Option<PathBuf>,
+    /// Amp skin: playlist editor shown under the amp.
+    amp_playlist: bool,
+    egui_ctx: egui::Context,
+    scan_tx: Sender<Scan>,
+    scan_rx: Receiver<Scan>,
+    /// Folder scans running in the background, and tracks they've found so far.
+    scanning: usize,
+    scan_found: usize,
+    /// Start playing the first track the next scan batch delivers.
+    autoplay_pending: bool,
     history: Vec<usize>,
     rng: u64,
 
@@ -158,6 +172,7 @@ impl App {
             }
         });
         let (extras_tx, extras_rx) = channel();
+        let (scan_tx, scan_rx) = channel();
 
         let mut player = Player::new();
         // Always start quiet rather than restoring whatever the last session ended at.
@@ -188,6 +203,16 @@ impl App {
             thumbbar: None,
             #[cfg(windows)]
             thumbbar_tried: false,
+            #[cfg(windows)]
+            media: None,
+            art_file: None,
+            amp_playlist: true,
+            egui_ctx: cc.egui_ctx.clone(),
+            scan_tx,
+            scan_rx,
+            scanning: 0,
+            scan_found: 0,
+            autoplay_pending: false,
             history: Vec::new(),
             rng: 0x9E37_79B9_7F4A_7C15 ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1),
             filter: String::new(),
@@ -220,19 +245,19 @@ impl App {
 
         let restored: Vec<PathBuf> = saved.playlist.into_iter().filter(|p| p.exists()).collect();
         let had_restored = !restored.is_empty();
-        app.add_paths(restored);
+        app.add_paths(restored, false, &cc.egui_ctx);
         if !opts.files.is_empty() {
-            let start = app.playlist.len();
-            app.add_paths(opts.files);
-            if app.playlist.len() > start {
-                app.play_index(start, &cc.egui_ctx);
-            }
+            app.add_paths(opts.files, true, &cc.egui_ctx);
         } else if had_restored {
             if let Some(i) = saved.current.filter(|i| *i < app.playlist.len()) {
                 app.load_index(i, true, &cc.egui_ctx);
             }
         }
         app
+    }
+
+    fn ctx_clone(&self) -> egui::Context {
+        self.egui_ctx.clone()
     }
 
     fn time(&self) -> f64 {
@@ -252,11 +277,36 @@ impl App {
 
     // ----------------------------------------------------------------------------- playlist
 
-    fn add_paths(&mut self, paths: Vec<PathBuf>) {
-        let mut files = Vec::new();
-        for p in paths {
-            collect(&p, &mut files);
+    /// Adds files right away; folders and .m3u playlists are scanned on a background thread
+    /// (a big library would otherwise freeze the window) and arrive in batches via `pump`.
+    /// With `autoplay`, the first added track starts playing.
+    fn add_paths(&mut self, paths: Vec<PathBuf>, autoplay: bool, ctx: &egui::Context) {
+        let (files, to_scan): (Vec<PathBuf>, Vec<PathBuf>) =
+            paths.into_iter().partition(|p| audio::is_audio_file(p) && p.is_file());
+        let start = self.playlist.len();
+        self.append(files);
+        if autoplay && self.playlist.len() > start {
+            self.advance_from(start, ctx);
+        } else if autoplay {
+            self.autoplay_pending = true;
         }
+        if !to_scan.is_empty() {
+            self.scanning += 1;
+            let tx = self.scan_tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let mut batch = Batcher { buf: Vec::new(), tx: &tx, ctx: &ctx };
+                for p in to_scan {
+                    collect(&p, &mut batch);
+                }
+                batch.flush();
+                let _ = tx.send(Scan::Done);
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn append(&mut self, files: Vec<PathBuf>) {
         for f in files {
             if !self.library.contains_key(&f) {
                 // placeholder from the file name until the tag reader gets to it
@@ -303,11 +353,12 @@ impl App {
         self.playlist.get(idx).and_then(|p| self.library.get(p))
     }
 
-    fn load_index(&mut self, idx: usize, paused: bool, ctx: &egui::Context) {
-        let Some(path) = self.playlist.get(idx).cloned() else { return };
+    /// Loads a track; false (with the reason in the status line) if it can't be played.
+    fn load_index(&mut self, idx: usize, paused: bool, ctx: &egui::Context) -> bool {
+        let Some(path) = self.playlist.get(idx).cloned() else { return false };
         if let Err(e) = self.player.load(&path, 0.0, paused) {
             self.set_status(e);
-            return;
+            return false;
         }
         if let Some(prev) = self.current.filter(|c| *c != idx) {
             self.history.push(prev);
@@ -327,16 +378,49 @@ impl App {
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let meta = meta.unwrap_or_else(|| meta::read_meta(&path));
-            let _ = tx.send(online::resolve(&path, &meta, online));
+            let mut extras = online::resolve(&path, &meta, online);
+            extras.art_file = extras.cover.as_ref().and_then(|(img, _)| write_art(&path, img));
+            let _ = tx.send(extras);
             ctx2.request_repaint();
         });
 
         let title = self.meta_of(idx).map(|m| m.display_title()).unwrap_or_default();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} — JAMP")));
+        true
     }
 
     fn play_index(&mut self, idx: usize, ctx: &egui::Context) {
         self.load_index(idx, false, ctx);
+    }
+
+    /// Plays the next track, skipping any that can't be opened (corrupt, or a format that needs
+    /// ffmpeg). Gives up after one lap of the playlist so a folder of bad files can't spin.
+    fn advance(&mut self, manual: bool, ctx: &egui::Context) {
+        // every pass that doesn't return is one more unplayable track
+        for skipped in 0..self.playlist.len().max(1) {
+            let Some(i) = self.next_index(manual) else { break };
+            if self.load_index(i, false, ctx) {
+                if skipped > 0 {
+                    let s = if skipped == 1 { "" } else { "s" };
+                    self.set_status(format!("Skipped {skipped} track{s} that couldn't be played"));
+                }
+                return;
+            }
+            // Treat the broken track as "current" so the next pick moves past it.
+            self.current = Some(i);
+            if !manual && self.repeat == Repeat::One {
+                break;
+            }
+        }
+        self.player.stop();
+    }
+
+    /// Plays `idx`, or the first playable track after it.
+    fn advance_from(&mut self, idx: usize, ctx: &egui::Context) {
+        if !self.load_index(idx, false, ctx) {
+            self.current = Some(idx);
+            self.advance(true, ctx);
+        }
     }
 
     fn next_index(&mut self, manual: bool) -> Option<usize> {
@@ -391,11 +475,7 @@ impl App {
             Action::Stop => {
                 self.player.stop();
             }
-            Action::Next => {
-                if let Some(i) = self.next_index(true) {
-                    self.play_index(i, ctx);
-                }
-            }
+            Action::Next => self.advance(true, ctx),
             Action::Prev => {
                 if self.player.position() > 3.0 {
                     self.player.seek(0.0);
@@ -424,6 +504,7 @@ impl App {
                 }
             }
             Action::PlayIndex(i) => self.play_index(i, ctx),
+            Action::TogglePlaylist => self.amp_playlist = !self.amp_playlist,
         }
     }
 
@@ -434,13 +515,13 @@ impl App {
             .add_filter("All files", &["*"])
             .pick_files()
         {
-            self.add_paths(files);
+            self.add_paths(files, false, &self.ctx_clone());
         }
     }
 
     fn open_folder(&mut self) {
         if let Some(dirs) = rfd::FileDialog::new().pick_folders() {
-            self.add_paths(dirs);
+            self.add_paths(dirs, false, &self.ctx_clone());
         }
     }
 
@@ -452,6 +533,10 @@ impl App {
 
     fn pump(&mut self, ctx: &egui::Context) {
         while let Ok((path, m)) = self.meta_rx.try_recv() {
+            // The window title was set from the file name; give it the real tags once known.
+            if self.current.and_then(|i| self.playlist.get(i)) == Some(&path) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} — JAMP", m.display_title())));
+            }
             self.library.insert(path, m);
             self.filter_dirty = true;
         }
@@ -462,6 +547,12 @@ impl App {
             self.extras_loading = false;
             self.cover = ex.cover.map(|(img, o)| (ctx.load_texture("cover", img, egui::TextureOptions::LINEAR), o));
             self.lyrics = ex.lyrics.map(|(l, o)| (Lyrics::parse(&l), o));
+            // Only the current track's art file is needed; drop the previous one.
+            if let Some(old) = std::mem::replace(&mut self.art_file, ex.art_file) {
+                if Some(&old) != self.art_file.as_ref() {
+                    let _ = std::fs::remove_file(old);
+                }
+            }
             self.cover_url = ex.cover_url;
         }
         if let Some(t) = self.pending_seek {
@@ -470,11 +561,30 @@ impl App {
                 self.pending_seek = None;
             }
         }
-        if self.player.track_finished() {
-            match self.next_index(false) {
-                Some(i) => self.play_index(i, ctx),
-                None => self.player.stop(),
+        while let Ok(msg) = self.scan_rx.try_recv() {
+            match msg {
+                Scan::Batch(files) => {
+                    let start = self.playlist.len();
+                    self.scan_found += files.len();
+                    self.append(files);
+                    if self.autoplay_pending && self.playlist.len() > start {
+                        self.autoplay_pending = false;
+                        if !self.player.is_loaded() {
+                            self.advance_from(start, ctx);
+                        }
+                    }
+                }
+                Scan::Done => {
+                    self.scanning = self.scanning.saturating_sub(1);
+                    if self.scanning == 0 {
+                        self.scan_found = 0;
+                        self.autoplay_pending = false;
+                    }
+                }
             }
+        }
+        if self.player.track_finished() {
+            self.advance(false, ctx);
         }
         if let Some(e) = self.player.last_error.take() {
             self.set_status(e);
@@ -588,6 +698,7 @@ impl App {
             info: self.player.info,
             time: self.time(),
             anim: &self.anim,
+            playlist_visible: self.amp_playlist,
         }
     }
 
@@ -679,14 +790,13 @@ impl App {
     /// Previous / Play-Pause / Next under the taskbar thumbnail.
     #[cfg(windows)]
     fn taskbar_buttons(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use crate::taskbar::{Button, Thumbbar};
         if !self.thumbbar_tried {
             self.thumbbar_tried = true;
-            if let Ok(handle) = frame.window_handle() {
-                if let RawWindowHandle::Win32(w) = handle.as_raw() {
-                    self.thumbbar = Thumbbar::install(w.hwnd.get(), ctx);
-                }
+            if let Some(hwnd) = window_hwnd(frame) {
+                self.thumbbar = Thumbbar::install(hwnd, ctx);
+                // Media keys + the Windows media card need the same window handle.
+                self.media = crate::media::Media::install(hwnd, ctx);
             }
         }
         let Some(bar) = &mut self.thumbbar else { return };
@@ -698,6 +808,53 @@ impl App {
                 Button::Next => Action::Next,
             };
             self.act(action, ctx);
+        }
+    }
+
+    /// Keyboard media keys, headset buttons and the media card in Windows' volume flyout.
+    #[cfg(windows)]
+    fn media_controls(&mut self, ctx: &egui::Context, _frame: &eframe::Frame) {
+        use crate::media::{Event, NowInfo, SeekDirection, State};
+        let Some(media) = &self.media else { return };
+        let events = media.take_events();
+        for event in events {
+            let pos = self.player.position();
+            let action = match event {
+                Event::Play => Action::Play,
+                Event::Pause if self.player.is_playing() => Action::Toggle,
+                Event::Toggle => Action::Toggle,
+                Event::Next => Action::Next,
+                Event::Previous => Action::Prev,
+                Event::Stop => Action::Stop,
+                Event::Seek(SeekDirection::Forward) => Action::Seek(pos + 10.0),
+                Event::Seek(SeekDirection::Backward) => Action::Seek((pos - 10.0).max(0.0)),
+                Event::SeekBy(SeekDirection::Forward, d) => Action::Seek(pos + d.as_secs_f64()),
+                Event::SeekBy(SeekDirection::Backward, d) => Action::Seek((pos - d.as_secs_f64()).max(0.0)),
+                Event::SetPosition(p) => Action::Seek(p.0.as_secs_f64()),
+                _ => continue,
+            };
+            self.act(action, ctx);
+        }
+
+        let state = if self.player.is_playing() {
+            State::Playing
+        } else if self.player.is_paused() {
+            State::Paused
+        } else {
+            State::Stopped
+        };
+        let meta = self.current.filter(|_| state != State::Stopped).and_then(|i| self.meta_of(i)).cloned();
+        let info = meta.as_ref().map(|m| NowInfo {
+            title: &m.title,
+            artist: &m.artist,
+            album: &m.album,
+            duration: m.duration.unwrap_or(0.0),
+            art: self.art_file.as_deref(),
+            state,
+            position: self.player.position(),
+        });
+        if let Some(media) = &mut self.media {
+            media.update(info);
         }
     }
 
@@ -731,7 +888,9 @@ impl App {
                         self.set_status("Cache cleared");
                     }
                     if ui.button("Re-fetch current track").clicked() {
-                        online::clear_cache();
+                        if let Some(m) = self.current.and_then(|i| self.meta_of(i)).cloned() {
+                            online::forget(&m);
+                        }
                         if let Some(c) = self.current {
                             let paused = self.player.is_paused();
                             let pos = self.player.position();
@@ -865,7 +1024,11 @@ impl App {
             // "site-date" box on the far right
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let total: f64 = self.playlist.iter().filter_map(|p| self.library.get(p)?.duration).sum();
-                let text = format!("{} tracks · {}", self.playlist.len(), fmt_time(total));
+                let text = if self.scanning > 0 {
+                    format!("Scanning… {} found", self.scan_found)
+                } else {
+                    format!("{} tracks · {}", self.playlist.len(), fmt_time(total))
+                };
                 egui::Frame::new().fill(INK).stroke(Stroke::new(2.0f32, YELLOW)).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
                     ui.label(RichText::new(text).color(YELLOW));
                 });
@@ -1123,6 +1286,8 @@ impl eframe::App for App {
         self.track_window(ctx);
         #[cfg(windows)]
         self.taskbar_buttons(ctx, frame);
+        #[cfg(windows)]
+        self.media_controls(ctx, frame);
         #[cfg(not(windows))]
         let _ = frame;
 
@@ -1137,12 +1302,8 @@ impl eframe::App for App {
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() {
-            let was_empty = self.playlist.is_empty();
-            let start = self.playlist.len();
-            self.add_paths(dropped);
-            if (was_empty || !self.player.is_loaded()) && self.playlist.len() > start {
-                self.play_index(start, ctx);
-            }
+            let autoplay = self.playlist.is_empty() || !self.player.is_loaded();
+            self.add_paths(dropped, autoplay, ctx);
         }
 
         // the whole window is the night sky
@@ -1186,8 +1347,10 @@ impl eframe::App for App {
                     acts = skins::amp::draw(ui, rect, &np);
                     ui.add_space(14.0);
                     let below = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() + 14.0), Pos2::new(rect.right(), avail.bottom()));
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(below));
-                    window(&mut child, "Playlist Editor", |ui| self.playlist_view(ui, ctx, true));
+                    if self.amp_playlist {
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(below));
+                        window(&mut child, "Playlist Editor", |ui| self.playlist_view(ui, ctx, true));
+                    }
                 });
             }
             device => {
@@ -1282,8 +1445,59 @@ impl eframe::App for App {
     }
 }
 
+enum Scan {
+    Batch(Vec<PathBuf>),
+    Done,
+}
+
+/// Collects scanned files and hands them to the UI in batches, so tracks show up while a big
+/// folder is still being walked.
+struct Batcher<'a> {
+    buf: Vec<PathBuf>,
+    tx: &'a Sender<Scan>,
+    ctx: &'a egui::Context,
+}
+
+impl Batcher<'_> {
+    fn push(&mut self, path: PathBuf) {
+        self.buf.push(path);
+        if self.buf.len() >= 256 {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.buf.is_empty() {
+            let _ = self.tx.send(Scan::Batch(std::mem::take(&mut self.buf)));
+            self.ctx.request_repaint();
+        }
+    }
+}
+
+/// Writes the cover as a PNG in the cache folder, named per track, for the Windows media card.
+fn write_art(track: &Path, img: &egui::ColorImage) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    track.hash(&mut h);
+    let dir = online::cache_dir().join("nowplaying");
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = dir.join(format!("{:016x}.png", h.finish()));
+    let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+    image::save_buffer(&file, &rgba, img.width() as u32, img.height() as u32, image::ColorType::Rgba8).ok()?;
+    Some(file)
+}
+
+#[cfg(windows)]
+fn window_hwnd(frame: &eframe::Frame) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match frame.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+        _ => None,
+    }
+}
+
 /// Expands folders (recursively, sorted) and .m3u playlists into audio files.
-fn collect(p: &Path, out: &mut Vec<PathBuf>) {
+fn collect(p: &Path, out: &mut Batcher) {
     if p.is_dir() {
         let Ok(rd) = std::fs::read_dir(p) else { return };
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();

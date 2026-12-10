@@ -18,6 +18,8 @@ cover art from free online sources, but only when a file doesn't already have th
 - **Synced lyrics and cover art**: read from the file first, fetched online only when missing.
 - **Any language**: Japanese, Chinese, Korean, Cyrillic, Greek, Thai, Arabic, Hebrew and more,
   with right-to-left text laid out correctly.
+- **Media keys**: keyboard and headset play/pause/next work in the background, and the Windows
+  media card shows the current track with its cover.
 - **Discord Rich Presence**: optional "Listening to …" status with a progress bar.
 - **Portable**: a single executable that can keep all of its data in a folder next to itself.
 - **Small**: one ~11 MB executable; no installer, no runtime to install.
@@ -28,7 +30,7 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
 
 | | |
 |---|---|
-| **Modern**: a foobar-style playlist with cover art, track details, synced lyrics and a spectrum analyser. | **Amp**: a late-90s desktop amp with a seven-segment time display, a spectrum/oscilloscope (click to switch), a scrolling title and a playlist editor. |
+| **Modern**: a foobar-style playlist with cover art, track details, synced lyrics and a spectrum analyser. | **Amp**: a late-90s desktop amp with a seven-segment time display, a spectrum/oscilloscope (click to switch), a scrolling title and a playlist editor you can show or hide with **PLAYLIST**. |
 | ![Modern skin](docs/screenshots/modern.png) | ![Amp skin](docs/screenshots/amp.png) |
 | **CD**: a portable CD player. The album cover is printed on the disc, which spins while playing; the lid opens when nothing is loaded. | **MP3**: a pocket player with a screen and a click wheel. Drag around the wheel to change the volume. |
 | ![CD skin](docs/screenshots/cd.png) | ![MP3 skin](docs/screenshots/mp3.png) |
@@ -47,8 +49,15 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
   repeat all / repeat one, and the playlist restored on the next launch.
 - Spectrum analyser and oscilloscope driven by the audio actually playing.
 - JAMP always starts at 5% volume, so it never blasts at launch.
-- On Windows, hovering over JAMP's taskbar icon shows **Previous / Play-Pause / Next** buttons
-  under the window preview, like other music players.
+- On Windows, keyboard media keys (play/pause, next, previous) and headset buttons control JAMP
+  even when it's in the background, and the media card in Windows' volume / quick settings
+  flyout shows the current track, its cover art and a seek bar.
+- Hovering over JAMP's taskbar icon shows **Previous / Play-Pause / Next** buttons under the
+  window preview, like other music players.
+- Tracks that can't be played (corrupt files, or formats that need ffmpeg when it isn't
+  installed) are skipped automatically instead of stopping the playlist.
+- Large folders are scanned in the background, so tracks appear and playback can start while
+  the rest of a library is still being added.
 
 ### Lyrics and cover art
 
@@ -66,7 +75,9 @@ JAMP looks for lyrics and cover art in this order and stops at the first hit:
 
 Online lookups send only the artist, title, album and track length; audio files never leave
 your computer. Each song is looked up once and the result, including "not found", is cached.
-Online lookups can be turned off entirely.
+If a service can't be reached (offline, timed out, busy), nothing is cached and the lookup is
+retried the next time the song plays. Online lookups can be turned off entirely, and
+**Re-fetch current track** in Settings retries just the playing song.
 
 ### Languages
 

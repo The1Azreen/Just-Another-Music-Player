@@ -4,6 +4,8 @@ mod app;
 mod audio;
 mod discord;
 mod lyrics;
+#[cfg(windows)]
+mod media;
 mod meta;
 mod online;
 mod skins;

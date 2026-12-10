@@ -45,6 +45,8 @@ pub struct Extras {
     pub lyrics: Option<(String, Origin)>,
     /// Where an online cover came from, for things that need a link (Discord).
     pub cover_url: Option<String>,
+    /// The cover written to disk as a PNG, for the Windows media card (filled in by the app).
+    pub art_file: Option<PathBuf>,
 }
 
 pub fn cache_dir() -> PathBuf {
@@ -61,6 +63,25 @@ pub fn clear_cache() {
     let _ = std::fs::remove_dir_all(&dir);
     cache_dir();
 }
+
+/// Drops one track's cached lookups (including "not found"), so the next play asks again.
+pub fn forget(meta: &TrackMeta) {
+    let dir = cache_dir();
+    if let Some(k) = lyrics_key(meta) {
+        let _ = std::fs::remove_file(dir.join("lyrics").join(k));
+    }
+    if let Some(k) = cover_key(meta) {
+        let _ = std::fs::remove_file(dir.join("covers").join(&k));
+        let _ = std::fs::remove_file(dir.join("covers").join(format!("{k}.url")));
+    }
+}
+
+/// The service couldn't be reached (offline, timeout, rate-limited, server error). Unlike a
+/// definite "not found", this must never be cached, or the track would stay bare forever.
+struct Unreachable;
+
+/// `Ok(Some)` found, `Ok(None)` definitely not there, `Err` try again another time.
+type Lookup<T> = Result<Option<T>, Unreachable>;
 
 /// FNV-1a, so cache file names stay stable across builds.
 fn key(parts: &[&str]) -> String {
@@ -127,7 +148,7 @@ pub fn resolve(path: &Path, meta: &TrackMeta, allow_online: bool) -> Extras {
         }
     }
 
-    Extras { path: path.to_path_buf(), cover, lyrics, cover_url }
+    Extras { path: path.to_path_buf(), cover, lyrics, cover_url, art_file: None }
 }
 
 fn lyrics_key(meta: &TrackMeta) -> Option<String> {
@@ -146,7 +167,7 @@ fn cached_or_fetch(
     kind: &str,
     key: &Option<String>,
     allow_online: bool,
-    fetch: impl FnOnce() -> Option<Vec<u8>>,
+    fetch: impl FnOnce() -> Lookup<Vec<u8>>,
 ) -> Option<(Vec<u8>, Origin)> {
     let key = key.as_ref()?;
     let file = cache_dir().join(kind).join(key);
@@ -157,30 +178,44 @@ fn cached_or_fetch(
         return None;
     }
     match fetch() {
-        Some(bytes) => {
+        Ok(Some(bytes)) => {
             let _ = std::fs::write(&file, &bytes);
             Some((bytes, Origin::Online))
         }
-        None => {
+        Ok(None) => {
             let _ = std::fs::write(&file, MISS);
             None
         }
+        Err(Unreachable) => None,
     }
 }
 
-fn get_json(agent: &ureq::Agent, url: &str, query: &[(&str, &str)]) -> Option<Value> {
+fn get(agent: &ureq::Agent, url: &str, query: &[(&str, &str)]) -> Lookup<ureq::Response> {
     let mut req = agent.get(url);
     for (k, v) in query {
         req = req.query(k, v);
     }
-    req.call().ok()?.into_json().ok()
+    match req.call() {
+        Ok(resp) => Ok(Some(resp)),
+        // The service answered: there's nothing there.
+        Err(ureq::Error::Status(400 | 404 | 410, _)) => Ok(None),
+        // Offline, timed out, rate-limited (429) or a server error: ask again next time.
+        Err(_) => Err(Unreachable),
+    }
 }
 
-fn get_bytes(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
-    let resp = agent.get(url).call().ok()?;
+fn get_json(agent: &ureq::Agent, url: &str, query: &[(&str, &str)]) -> Lookup<Value> {
+    match get(agent, url, query)? {
+        Some(resp) => resp.into_json().map(Some).map_err(|_| Unreachable),
+        None => Ok(None),
+    }
+}
+
+fn get_bytes(agent: &ureq::Agent, url: &str) -> Lookup<Vec<u8>> {
+    let Some(resp) = get(agent, url, &[])? else { return Ok(None) };
     let mut buf = Vec::new();
-    resp.into_reader().take(20 * 1024 * 1024).read_to_end(&mut buf).ok()?;
-    (!buf.is_empty()).then_some(buf)
+    resp.into_reader().take(20 * 1024 * 1024).read_to_end(&mut buf).map_err(|_| Unreachable)?;
+    Ok((!buf.is_empty()).then_some(buf))
 }
 
 fn lyrics_from(v: &Value) -> Option<String> {
@@ -190,7 +225,7 @@ fn lyrics_from(v: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn fetch_lyrics(meta: &TrackMeta) -> Option<Vec<u8>> {
+fn fetch_lyrics(meta: &TrackMeta) -> Lookup<Vec<u8>> {
     let agent = agent();
     let dur = meta.duration.map(|d| format!("{}", d.round() as u64)).unwrap_or_default();
     let mut q = vec![("artist_name", meta.artist.as_str()), ("track_name", meta.title.as_str())];
@@ -200,16 +235,19 @@ fn fetch_lyrics(meta: &TrackMeta) -> Option<Vec<u8>> {
     if !dur.is_empty() {
         q.push(("duration", dur.as_str()));
     }
-    if let Some(l) = get_json(&agent, "https://lrclib.net/api/get", &q).as_ref().and_then(lyrics_from) {
-        return Some(l.into_bytes());
+    if let Some(l) = get_json(&agent, "https://lrclib.net/api/get", &q)?.as_ref().and_then(lyrics_from) {
+        return Ok(Some(l.into_bytes()));
     }
     // Fuzzy fallback: album names and durations often disagree between releases.
-    let results = get_json(
+    let Some(results) = get_json(
         &agent,
         "https://lrclib.net/api/search",
         &[("artist_name", &meta.artist), ("track_name", &meta.title)],
-    )?;
-    let arr = results.as_array()?;
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(arr) = results.as_array() else { return Ok(None) };
     let best = arr
         .iter()
         .filter(|r| lyrics_from(r).is_some())
@@ -217,11 +255,11 @@ fn fetch_lyrics(meta: &TrackMeta) -> Option<Vec<u8>> {
             let d = r.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
             let synced = r.get("syncedLyrics").and_then(Value::as_str).is_some();
             ((d - meta.duration.unwrap_or(d)).abs() as i64) * 2 + if synced { 0 } else { 1 }
-        })?;
-    lyrics_from(best).map(String::into_bytes)
+        });
+    Ok(best.and_then(lyrics_from).map(String::into_bytes))
 }
 
-fn fetch_cover(meta: &TrackMeta, url_out: &mut Option<String>) -> Option<Vec<u8>> {
+fn fetch_cover(meta: &TrackMeta, url_out: &mut Option<String>) -> Lookup<Vec<u8>> {
     let agent = agent();
     let (entity, term) = if meta.album.is_empty() {
         ("song", format!("{} {}", meta.artist, meta.title))
@@ -232,7 +270,7 @@ fn fetch_cover(meta: &TrackMeta, url_out: &mut Option<String>) -> Option<Vec<u8>
         &agent,
         "https://itunes.apple.com/search",
         &[("term", &term), ("entity", entity), ("limit", "5"), ("media", "music")],
-    );
+    )?;
     let artist_lc = meta.artist.to_lowercase();
     if let Some(url) = itunes.as_ref().and_then(|v| v.get("results")?.as_array().cloned()).and_then(|rs| {
         rs.iter()
@@ -244,14 +282,14 @@ fn fetch_cover(meta: &TrackMeta, url_out: &mut Option<String>) -> Option<Vec<u8>
             .and_then(|r| r.get("artworkUrl100")?.as_str().map(str::to_string))
     }) {
         let big = url.replace("100x100bb", "600x600bb");
-        if let Some(b) = get_bytes(&agent, &big) {
+        if let Some(b) = get_bytes(&agent, &big)? {
             *url_out = Some(big);
-            return Some(b);
+            return Ok(Some(b));
         }
     }
 
     let release = if meta.album.is_empty() { &meta.title } else { &meta.album };
-    let mb = get_json(
+    let Some(mb) = get_json(
         &agent,
         "https://musicbrainz.org/ws/2/release/",
         &[
@@ -259,16 +297,21 @@ fn fetch_cover(meta: &TrackMeta, url_out: &mut Option<String>) -> Option<Vec<u8>
             ("fmt", "json"),
             ("limit", "3"),
         ],
-    )?;
-    for rel in mb.get("releases")?.as_array()? {
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(releases) = mb.get("releases").and_then(Value::as_array) else { return Ok(None) };
+    for rel in releases {
         let Some(id) = rel.get("id").and_then(Value::as_str) else { continue };
         let url = format!("https://coverartarchive.org/release/{id}/front-500");
-        if let Some(b) = get_bytes(&agent, &url) {
+        // A 404 here just means this release has no art; try the next one.
+        if let Some(b) = get_bytes(&agent, &url)? {
             *url_out = Some(url);
-            return Some(b);
+            return Ok(Some(b));
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -285,15 +328,26 @@ mod tests {
         assert_ne!(key(&["ab", "c"]), key(&["a", "bc"]));
     }
 
+    #[test]
+    fn unreachable_lookups_are_not_cached() {
+        let key = Some(format!("test-unreachable-{}", std::process::id()));
+        let file = cache_dir().join("lyrics").join(key.as_ref().unwrap());
+        assert!(cached_or_fetch("lyrics", &key, true, || Err(Unreachable)).is_none());
+        assert!(!file.exists(), "a network failure was cached as a permanent miss");
+        assert!(cached_or_fetch("lyrics", &key, true, || Ok(None)).is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), MISS);
+        let _ = std::fs::remove_file(&file);
+    }
+
     /// Hits the real services: `cargo test -- --ignored`
     #[test]
     #[ignore]
     fn fetches_lyrics_and_cover_online() {
         let m = song("Daft Punk", "One More Time", "Discovery", 320.0);
-        let lyr = fetch_lyrics(&m).expect("lyrics");
+        let lyr = fetch_lyrics(&m).ok().flatten().expect("lyrics");
         assert!(String::from_utf8(lyr).unwrap().contains("One more time"));
         let mut url = None;
-        let cover = fetch_cover(&m, &mut url).expect("cover");
+        let cover = fetch_cover(&m, &mut url).ok().flatten().expect("cover");
         assert!(url.is_some_and(|u| u.starts_with("https://")));
         assert!(decode_cover(&cover).is_some());
     }

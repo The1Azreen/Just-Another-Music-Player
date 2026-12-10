@@ -72,6 +72,7 @@ pub enum Action {
     Shuffle,
     Repeat,
     PlayIndex(usize),
+    TogglePlaylist,
 }
 
 /// Physical state of the moving parts, integrated each frame by the app.
@@ -111,6 +112,8 @@ pub struct NowPlaying<'a> {
     pub info: StreamInfo,
     pub time: f64,
     pub anim: &'a Anim,
+    /// Whether the skin's own playlist panel is showing (Amp's PL button).
+    pub playlist_visible: bool,
 }
 
 impl NowPlaying<'_> {

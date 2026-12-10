@@ -100,8 +100,9 @@ struct SymphoniaBackend {
 }
 
 impl SymphoniaBackend {
-    /// Opens the file and decodes up to the first chunk so channel count and rate are known.
-    fn open(path: &Path, start: f64) -> Result<(Self, Vec<f32>, u16, u32), String> {
+    /// Opens the file, seeks to `start` and decodes up to the first chunk so channel count and
+    /// rate are known. Also returns the position playback really starts at.
+    fn open(path: &Path, start: f64) -> Result<(Self, Vec<f32>, u16, u32, f64), String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
@@ -117,30 +118,58 @@ impl SymphoniaBackend {
             )
             .map_err(|e| e.to_string())?;
         let mut format = probed.format;
-        let track = format
+        let (track_id, params) = format
             .tracks()
             .iter()
             .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            .map(|t| (t.id, t.codec_params.clone()))
             .ok_or("no audio track")?;
-        let track_id = track.id;
         let decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
+            .make(&params, &DecoderOptions::default())
             .map_err(|e| e.to_string())?;
 
+        // Where the reader actually landed. Seeks usually land a little before the target (on
+        // a packet boundary); not every format can seek at all, and then it's the start.
+        let mut landed = 0.0;
         if start > 0.0 {
-            // Not every format can seek; playing from the top is a reasonable fallback.
-            let _ = format.seek(
-                SeekMode::Coarse,
-                SeekTo::Time { time: Time::from(start), track_id: Some(track_id) },
-            );
+            let to = SeekTo::Time { time: Time::from(start), track_id: Some(track_id) };
+            if let Ok(seeked) = format.seek(SeekMode::Accurate, to) {
+                landed = params
+                    .time_base
+                    .map(|tb| {
+                        let t = tb.calc_time(seeked.actual_ts);
+                        t.seconds as f64 + t.frac
+                    })
+                    .unwrap_or(start);
+            }
         }
 
         let mut backend =
             SymphoniaBackend { format, decoder, track_id, channels: 0, sample_buf: None };
         backend.decoder.reset();
-        let (first, channels, rate) = backend.decode_next().ok_or("no decodable audio")?;
+        let (mut first, channels, rate) = backend.decode_next().ok_or("no decodable audio")?;
         backend.channels = channels;
-        Ok((backend, first, channels, rate))
+
+        // Decode and drop the audio between the landing point and the target, so playback
+        // (and synced lyrics) start exactly where asked. Capped so a bad index can't stall us.
+        let gap = (start - landed).clamp(0.0, 30.0);
+        let mut skip = (gap * rate as f64) as usize * channels.max(1) as usize;
+        while skip > 0 {
+            if skip < first.len() {
+                first.drain(..skip);
+                skip = 0;
+            } else {
+                skip -= first.len();
+                match backend.next_chunk() {
+                    Some(chunk) => first = chunk,
+                    None => {
+                        first = Vec::new(); // target is past the end
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((backend, first, channels, rate, landed + gap))
     }
 
     fn decode_next(&mut self) -> Option<(Vec<f32>, u16, u32)> {
@@ -250,13 +279,13 @@ impl Drop for FfmpegBackend {
     }
 }
 
-type Opened = (Box<dyn Backend>, Vec<f32>, u16, u32, bool);
+type Opened = (Box<dyn Backend>, Vec<f32>, u16, u32, bool, f64);
 
-/// Symphonia first; ffmpeg for whatever it can't handle. Returns
-/// (backend, first decoded chunk, channels, sample rate, via ffmpeg).
+/// Symphonia first; ffmpeg for whatever it can't handle. Returns (backend, first decoded chunk,
+/// channels, sample rate, via ffmpeg, position playback actually starts at).
 fn open_backend(path: &Path, start: f64) -> Result<Opened, String> {
     match SymphoniaBackend::open(path, start) {
-        Ok((b, first, ch, rate)) => Ok((Box::new(b), first, ch, rate, false)),
+        Ok((b, first, ch, rate, pos)) => Ok((Box::new(b), first, ch, rate, false, pos)),
         Err(sym_err) => {
             if !ffmpeg_available() {
                 return Err(format!(
@@ -265,7 +294,7 @@ fn open_backend(path: &Path, start: f64) -> Result<Opened, String> {
                 ));
             }
             let b = FfmpegBackend::open(path, start)?;
-            Ok((Box::new(b), Vec::new(), 2, FFMPEG_RATE, true))
+            Ok((Box::new(b), Vec::new(), 2, FFMPEG_RATE, true, start.max(0.0)))
         }
     }
 }
@@ -401,7 +430,7 @@ impl Player {
         self.stop();
         let handle = self.handle.as_ref().ok_or("no audio output device")?;
 
-        let (backend, first, channels, rate, via_ffmpeg) = open_backend(path, start)?;
+        let (backend, first, channels, rate, via_ffmpeg, position) = open_backend(path, start)?;
 
         let state = Arc::new(TrackState {
             frames_played: AtomicU64::new(0),
@@ -431,7 +460,7 @@ impl Player {
         self.sink = Some(sink);
         self.state = state;
         self.current = Some(path.to_path_buf());
-        self.offset = start.max(0.0);
+        self.offset = position;
         self.paused = paused;
         self.info = StreamInfo { channels, sample_rate: rate, via_ffmpeg };
         self.last_error = None;
@@ -628,7 +657,8 @@ mod tests {
             if !is_audio_file(&path) {
                 continue;
             }
-            let (mut b, first, ch, rate, ff) = open_backend(&path, 30.0).unwrap_or_else(|e| panic!("{e}"));
+            let (mut b, first, ch, rate, ff, pos) = open_backend(&path, 30.0).unwrap_or_else(|e| panic!("{e}"));
+            assert!((pos - 30.0).abs() < 0.05, "{}: started at {pos} instead of 30 s", path.display());
             let mut got = first.len();
             while got < (rate as usize) * ch as usize {
                 got += b.next_chunk().expect("stream ended early").len();
@@ -639,3 +669,5 @@ mod tests {
         assert!(n > 0);
     }
 }
+
+
