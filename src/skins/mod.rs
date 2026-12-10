@@ -117,6 +117,8 @@ pub struct NowPlaying<'a> {
     pub playlist_visible: bool,
     /// Equalizer switched on (Amp's EQ lamp).
     pub eq_enabled: bool,
+    /// Seconds the synced lyrics are moved earlier (negative = later) for this track.
+    pub lyrics_shift: f64,
 }
 
 impl NowPlaying<'_> {
@@ -138,7 +140,7 @@ impl NowPlaying<'_> {
 
     pub fn current_lyric(&self) -> Option<&str> {
         let l = self.lyrics?;
-        let i = l.current_line(self.pos)?;
+        let i = l.current_line(self.pos + self.lyrics_shift)?;
         Some(l.lines[i].1.as_str()).filter(|s| !s.is_empty())
     }
 }

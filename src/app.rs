@@ -18,6 +18,8 @@ use crate::theme::*;
 const BANDS: usize = 32;
 const ROW_H: f32 = 20.0;
 const STARTUP_VOLUME: f32 = 0.05;
+/// Step for the lyrics timing buttons, in seconds.
+const LYRICS_STEP: f64 = 0.25;
 const MINI_SIZE: Vec2 = Vec2::new(440.0, 160.0);
 /// Queue the next track this long before the current one ends, for gapless playback.
 const PRELOAD_SECS: f64 = 12.0;
@@ -55,6 +57,8 @@ struct Saved {
     replaygain: replaygain::Settings,
     mini: bool,
     mini_on_top: bool,
+    /// Per-track lyrics timing shifts in seconds, keyed by file path (only non-zero ones).
+    lyrics_shifts: HashMap<String, f64>,
     maximized: bool,
 }
 
@@ -76,6 +80,7 @@ impl Default for Saved {
             replaygain: replaygain::Settings::default(),
             mini: false,
             mini_on_top: true,
+            lyrics_shifts: HashMap::new(),
             maximized: false,
         }
     }
@@ -113,11 +118,15 @@ pub struct App {
     show_settings: bool,
     show_eq: bool,
     eq: EqSettings,
+    /// The current track's lyrics shift (seconds earlier; negative = later).
+    lyrics_shift: f64,
     /// Open in mini mode once the window exists (last session ended in it, or --mini).
     start_mini: bool,
     replaygain: replaygain::Settings,
     mini: bool,
     mini_on_top: bool,
+    /// Per-track lyrics timing shifts in seconds, keyed by file path (only non-zero ones).
+    lyrics_shifts: HashMap<String, f64>,
     window_size: Option<Vec2>,
     maximized: bool,
     /// Applied on the first frame, once the window exists on the right monitor.
@@ -232,6 +241,8 @@ impl App {
             replaygain: saved.replaygain,
             mini: false,
             mini_on_top: saved.mini_on_top,
+            lyrics_shifts: saved.lyrics_shifts,
+            lyrics_shift: 0.0,
             start_mini: saved.mini || opts.mini,
             window_size: saved.window_size.map(Vec2::from),
             maximized: saved.maximized,
@@ -433,6 +444,7 @@ impl App {
         self.preloaded = None;
         self.preload_gen = None;
         self.consume(idx);
+        self.lyrics_shift = self.lyrics_shifts.get(&path.to_string_lossy().into_owned()).copied().unwrap_or(0.0);
         if let Some(prev) = self.current.filter(|c| *c != idx) {
             self.history.push(prev);
         }
@@ -524,6 +536,20 @@ impl App {
             Some(c) if c + 1 < n => Some(c + 1),
             Some(_) if wrap => Some(0),
             Some(_) => None,
+        }
+    }
+
+    /// Changes and remembers the current track's lyrics timing.
+    fn set_lyrics_shift(&mut self, shift: f64) {
+        let shift = (shift / LYRICS_STEP).round() * LYRICS_STEP; // no float drift from repeated steps
+        self.lyrics_shift = shift;
+        if let Some(path) = self.current.and_then(|i| self.playlist.get(i)) {
+            let key = path.to_string_lossy().into_owned();
+            if shift == 0.0 {
+                self.lyrics_shifts.remove(&key);
+            } else {
+                self.lyrics_shifts.insert(key, shift);
+            }
         }
     }
 
@@ -888,6 +914,7 @@ impl App {
             anim: &self.anim,
             playlist_visible: self.amp_playlist,
             eq_enabled: self.eq.enabled,
+            lyrics_shift: self.lyrics_shift,
         }
     }
 
@@ -1758,7 +1785,8 @@ impl App {
     }
 
     fn lyrics_view(&mut self, ui: &mut Ui) {
-        let pos = self.player.position();
+        let pos = self.player.position() + self.lyrics_shift;
+        let mut new_shift = None;
         match &self.lyrics {
             None => {
                 ui.add_space(8.0);
@@ -1781,6 +1809,31 @@ impl App {
                     o => o.label(),
                 };
                 ui.label(RichText::new(format!("{} · {}", if lyr.synced { "synced" } else { "plain" }, src)).small().color(DIM));
+                if lyr.synced {
+                    let mut shift = self.lyrics_shift;
+                    ui.horizontal(|ui| {
+                        if ui.small_button("◀ Earlier").on_hover_text("Lyrics are behind the singing").clicked() {
+                            shift += LYRICS_STEP;
+                        }
+                        let label = if shift.abs() < 1e-9 {
+                            "in sync".to_string()
+                        } else if shift > 0.0 {
+                            format!("{shift:.2} s earlier")
+                        } else {
+                            format!("{:.2} s later", -shift)
+                        };
+                        ui.label(RichText::new(label).small().color(if shift == 0.0 { DIM } else { TEAL }));
+                        if ui.small_button("Later ▶").on_hover_text("Lyrics are ahead of the singing").clicked() {
+                            shift -= LYRICS_STEP;
+                        }
+                        if shift != 0.0 && ui.small_button("Reset").clicked() {
+                            shift = 0.0;
+                        }
+                    });
+                    if shift != self.lyrics_shift {
+                        new_shift = Some(shift);
+                    }
+                }
                 ui.separator();
                 let cur = lyr.current_line(pos);
                 let changed = cur != self.last_lyric_line;
@@ -1805,6 +1858,9 @@ impl App {
                 });
                 self.last_lyric_line = cur;
             }
+        }
+        if let Some(shift) = new_shift {
+            self.set_lyrics_shift(shift);
         }
     }
 
@@ -1925,6 +1981,7 @@ impl eframe::App for App {
             replaygain: self.replaygain.clone(),
             mini: self.mini,
             mini_on_top: self.mini_on_top,
+            lyrics_shifts: self.lyrics_shifts.clone(),
             window_size: self.window_size.map(|s| [s.x, s.y]),
             maximized: self.maximized,
         };

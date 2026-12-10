@@ -90,6 +90,10 @@ If a service can't be reached (offline, timed out, busy), nothing is cached and 
 retried the next time the song plays. Online lookups can be turned off entirely, and
 **Re-fetch current track** in Settings retries just the playing song.
 
+**Lyrics timing.** If synced lyrics run ahead of or behind the singing, use **◀ Earlier** and
+**Later ▶** at the top of the Lyrics panel (0.25 s steps). The shift is remembered for that track
+and applies everywhere the current line is shown; **Reset** puts it back in sync.
+
 ### Languages
 
 - Japanese (kana and about 6,000 kanji) is drawn in the same pixel font as the rest of the UI.
