@@ -48,6 +48,8 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
 - **Gapless playback**: the next track is queued shortly before the current one ends and
   starts the instant it finishes, so live albums and DJ mixes play without breaks. (Applies
   between tracks with the same sample rate and channel count; others change over normally.)
+- **10-band equalizer** with presets, a live response curve and clipping protection (see
+  [Equalizer](#equalizer)).
 - **Shuffle without repeats**: every track plays once before any repeats, a new round never
   starts with the song that just ended, and Previous / Next step back and forth through what
   you've heard.
@@ -167,6 +169,20 @@ Open **Settings** from the top-right of the window.
 - **Discord**: show what you're listening to on your Discord profile (see below).
 - **Playlist**: clear the playlist, and check whether ffmpeg was found.
 
+### Equalizer
+
+Open it with **EQ** at the top of the window (or the **EQ** button on the Amp skin).
+
+- Ten bands from 31 Hz to 16 kHz, each ±12 dB, plus a preamp.
+- Presets: Flat, Bass Boost, Treble Boost, Rock, Pop, Jazz, Classical, Electronic, Vocal and
+  Acoustic. Moving any slider switches to "Custom".
+- The curve shows the EQ's combined effect across the audible range.
+- **Prevent clipping** (on by default) lowers the overall level by the largest boost, so boosted
+  bands don't distort.
+- Double-click a slider to reset it to 0 dB. Changes apply while the music plays, and the EQ is
+  remembered between sessions.
+- When the EQ is off or flat, the audio passes through untouched.
+
 ### Discord Rich Presence
 
 JAMP can show "Listening to" on your Discord profile with the track title, artist, album and a
@@ -200,6 +216,7 @@ jamp [FILES/FOLDERS/PLAYLISTS...] [options]
   --seek <seconds>                         start the first track at this position
   --fresh                                  ignore and don't save the previous session
   --settings                               open the settings window at start
+  --eq                                     open the equalizer at start
   --screenshot-dir <dir>                   screenshot every skin into <dir> and quit
 ```
 

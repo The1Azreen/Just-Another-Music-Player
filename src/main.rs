@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod discord;
+mod eq;
 mod lyrics;
 #[cfg(windows)]
 mod media;
@@ -39,6 +40,7 @@ jamp [FILES/FOLDERS/PLAYLISTS...] [options]
   --seek <seconds>                         start the first track at this position
   --fresh                                  ignore and don't save the previous session
   --settings                               open the settings window at start
+  --eq                                     open the equalizer at start
   --screenshot-dir <dir>                   screenshot every skin into <dir> and quit
   -h, --help                               this text";
 
@@ -52,6 +54,7 @@ fn main() -> eframe::Result {
             "--seek" => opts.seek = args.next().and_then(|s| s.parse().ok()),
             "--fresh" => opts.fresh = true,
             "--settings" => opts.open_settings = true,
+            "--eq" => opts.open_eq = true,
             "--screenshot-dir" => opts.screenshot_dir = args.next().map(PathBuf::from),
             "--size" => {
                 if let Some((w, h)) = args.next().as_deref().and_then(|s| s.split_once('x')) {

@@ -73,6 +73,7 @@ pub enum Action {
     Repeat,
     PlayIndex(usize),
     TogglePlaylist,
+    ToggleEq,
 }
 
 /// Physical state of the moving parts, integrated each frame by the app.
@@ -114,6 +115,8 @@ pub struct NowPlaying<'a> {
     pub anim: &'a Anim,
     /// Whether the skin's own playlist panel is showing (Amp's PL button).
     pub playlist_visible: bool,
+    /// Equalizer switched on (Amp's EQ lamp).
+    pub eq_enabled: bool,
 }
 
 impl NowPlaying<'_> {

@@ -23,6 +23,8 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
+use crate::eq::{Eq, EqProcessor, EqSettings};
+
 /// How many mono samples the visualiser tap keeps around.
 const TAP_LEN: usize = 4096;
 
@@ -337,6 +339,7 @@ struct StreamSource {
     rate: u32,
     state: Arc<TrackState>,
     cancel: Arc<AtomicBool>,
+    eq: EqProcessor,
     tap: Arc<Mutex<VecDeque<f32>>>,
     tap_pending: Vec<f32>,
     frame_acc: f32,
@@ -353,7 +356,8 @@ impl Iterator for StreamSource {
         }
         while self.idx >= self.buf.len() {
             match self.backend.next_chunk() {
-                Some(chunk) => {
+                Some(mut chunk) => {
+                    self.eq.process(&mut chunk);
                     self.buf = chunk;
                     self.idx = 0;
                 }
@@ -418,6 +422,7 @@ pub struct Player {
     _stream: Option<OutputStream>,
     state: Arc<TrackState>,
     tap: Arc<Mutex<VecDeque<f32>>>,
+    eq: Arc<Eq>,
     next: Option<Queued>,
     /// Bumped on every load (including seeks), so the app can tell its preload went stale.
     generation: u64,
@@ -441,6 +446,7 @@ impl Player {
             _stream: stream,
             state: TrackState::new(44_100),
             tap: Arc::new(Mutex::new(VecDeque::with_capacity(TAP_LEN))),
+            eq: Eq::new(),
             next: None,
             generation: 0,
             current: None,
@@ -482,12 +488,14 @@ impl Player {
     fn source(
         &self,
         backend: Box<dyn Backend>,
-        first: Vec<f32>,
+        mut first: Vec<f32>,
         channels: u16,
         rate: u32,
         state: Arc<TrackState>,
         cancel: Arc<AtomicBool>,
     ) -> StreamSource {
+        let mut eq = EqProcessor::new(self.eq.clone(), rate, channels);
+        eq.process(&mut first);
         StreamSource {
             backend,
             buf: first,
@@ -496,6 +504,7 @@ impl Player {
             rate,
             state,
             cancel,
+            eq,
             tap: self.tap.clone(),
             tap_pending: Vec::with_capacity(256),
             frame_acc: 0.0,
@@ -585,6 +594,11 @@ impl Player {
             }
             self.paused = paused;
         }
+    }
+
+    /// Applies to the playing track within one chunk, and to every track after it.
+    pub fn set_eq(&self, settings: &EqSettings) {
+        self.eq.set(settings);
     }
 
     pub fn set_volume(&mut self, v: f32) {

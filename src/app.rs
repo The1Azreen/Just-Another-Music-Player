@@ -7,6 +7,7 @@ use egui::{Align2, Color32, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind
 
 use crate::audio::{self, Player};
 use crate::discord;
+use crate::eq::{self, EqSettings};
 use crate::lyrics::Lyrics;
 use crate::meta::{self, TrackMeta};
 use crate::online::{self, Extras, Origin};
@@ -29,6 +30,7 @@ pub struct Options {
     pub seek: Option<f64>,
     pub fresh: bool,
     pub open_settings: bool,
+    pub open_eq: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -46,6 +48,7 @@ struct Saved {
     discord_client_id: String,
     /// Last un-maximized window size, in points.
     window_size: Option<[f32; 2]>,
+    eq: EqSettings,
     maximized: bool,
 }
 
@@ -63,6 +66,7 @@ impl Default for Saved {
             discord: false,
             discord_client_id: String::new(),
             window_size: None,
+            eq: EqSettings::default(),
             maximized: false,
         }
     }
@@ -98,6 +102,8 @@ pub struct App {
     last_presence: Option<discord::Activity>,
     cover_url: Option<String>,
     show_settings: bool,
+    show_eq: bool,
+    eq: EqSettings,
     window_size: Option<Vec2>,
     maximized: bool,
     /// Applied on the first frame, once the window exists on the right monitor.
@@ -164,7 +170,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> Self {
         install(&cc.egui_ctx);
 
-        let saved: Saved = if opts.fresh || opts.screenshot_dir.is_some() {
+        let saved: Saved = if opts.fresh {
             Saved::default()
         } else {
             cc.storage.and_then(|s| eframe::get_value(s, "jamp")).unwrap_or_default()
@@ -207,6 +213,8 @@ impl App {
             last_presence: None,
             cover_url: None,
             show_settings: opts.open_settings,
+            show_eq: opts.open_eq,
+            eq: saved.eq,
             window_size: saved.window_size.map(Vec2::from),
             maximized: saved.maximized,
             restore_window: Some((saved.window_size, saved.maximized)),
@@ -258,6 +266,7 @@ impl App {
             app.persist = false;
         }
         set_glow(app.glow);
+        app.player.set_eq(&app.eq);
         app.presence.configure(app.discord, &app.discord_client_id);
 
         let restored: Vec<PathBuf> = saved.playlist.into_iter().filter(|p| p.exists()).collect();
@@ -629,6 +638,7 @@ impl App {
             }
             Action::PlayIndex(i) => self.play_index(i, ctx),
             Action::TogglePlaylist => self.amp_playlist = !self.amp_playlist,
+            Action::ToggleEq => self.show_eq = !self.show_eq,
         }
     }
 
@@ -838,6 +848,7 @@ impl App {
             time: self.time(),
             anim: &self.anim,
             playlist_visible: self.amp_playlist,
+            eq_enabled: self.eq.enabled,
         }
     }
 
@@ -874,6 +885,10 @@ impl App {
                 }
                 if ui.add(egui::Button::new("Settings").selected(self.show_settings)).clicked() {
                     self.show_settings = !self.show_settings;
+                }
+                let eq_label = if self.eq.enabled { RichText::new("EQ").color(MAGENTA) } else { RichText::new("EQ") };
+                if ui.add(egui::Button::new(eq_label).selected(self.show_eq)).on_hover_text("Equalizer").clicked() {
+                    self.show_eq = !self.show_eq;
                 }
                 if ui.button("Add folder").clicked() {
                     self.open_folder();
@@ -995,6 +1010,79 @@ impl App {
         if let Some(media) = &mut self.media {
             media.update(info);
         }
+    }
+
+    fn eq_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_eq;
+        let mut eq = self.eq.clone();
+        let rate = if self.player.info.sample_rate > 0 { self.player.info.sample_rate } else { 44_100 };
+        egui::Window::new(RichText::new("Equalizer").font(bold(18.0)))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut eq.enabled, "Enabled");
+                    egui::ComboBox::from_id_salt("eq-preset").selected_text(eq.preset.clone()).show_ui(ui, |ui| {
+                        for (name, gains) in eq::PRESETS {
+                            if ui.selectable_label(eq.preset == *name, *name).clicked() {
+                                eq.gains_db = *gains;
+                                eq.preset = name.to_string();
+                                eq.enabled = true;
+                            }
+                        }
+                    });
+                    ui.checkbox(&mut eq.prevent_clipping, "Prevent clipping")
+                        .on_hover_text("Lowers the overall level by the largest boost, so boosted bands can't distort.");
+                    if ui.button("Reset").clicked() {
+                        eq.gains_db = [0.0; 10];
+                        eq.preamp_db = 0.0;
+                        eq.preset = "Flat".into();
+                    }
+                });
+                ui.add_space(6.0);
+                eq_curve(ui, &eq, rate);
+                ui.add_space(6.0);
+
+                // vertical sliders: preamp, then the ten bands
+                let before = eq.clone();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = 150.0;
+                    let column = |ui: &mut Ui, value: &mut f32, label: &str| {
+                        ui.vertical(|ui| {
+                            ui.set_width(40.0);
+                            ui.label(RichText::new(format!("{:+.1}", value)).small().color(if *value == 0.0 { DIM } else { TEAL }));
+                            let r = ui.add(
+                                egui::Slider::new(value, -eq::MAX_DB..=eq::MAX_DB).vertical().step_by(0.5).show_value(false),
+                            );
+                            if r.double_clicked() {
+                                *value = 0.0; // double-click a slider to centre it
+                            }
+                            ui.label(RichText::new(label).small());
+                        });
+                    };
+                    column(ui, &mut eq.preamp_db, "Pre");
+                    ui.separator();
+                    for (gain, label) in eq.gains_db.iter_mut().zip(eq::BAND_LABELS) {
+                        column(ui, gain, label);
+                    }
+                });
+                if eq.gains_db != before.gains_db || eq.preamp_db != before.preamp_db {
+                    eq.enabled = true; // moving a slider means you want to hear it
+                    if let Some((name, _)) = eq::PRESETS.iter().find(|(_, g)| *g == eq.gains_db) {
+                        eq.preset = name.to_string();
+                    } else {
+                        eq.preset = "Custom".into();
+                    }
+                }
+                ui.label(RichText::new("Double-click a slider to reset it.").small().color(DIM));
+            });
+        if eq != self.eq {
+            self.player.set_eq(&eq);
+            self.eq = eq;
+        }
+        self.show_eq = open;
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -1549,6 +1637,7 @@ impl eframe::App for App {
         }
 
         self.settings_window(ctx);
+        self.eq_window(ctx);
         self.sync_presence();
         self.take_screenshots(ctx);
 
@@ -1577,6 +1666,7 @@ impl eframe::App for App {
             glow: self.glow,
             discord: self.discord,
             discord_client_id: self.discord_client_id.clone(),
+            eq: self.eq.clone(),
             window_size: self.window_size.map(|s| [s.x, s.y]),
             maximized: self.maximized,
         };
@@ -1671,6 +1761,38 @@ fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
     #[cfg(all(unix, not(target_os = "macos")))]
     let prog = "xdg-open";
     std::process::Command::new(prog).arg(dir).spawn().map(|_| ())
+}
+
+/// The EQ's combined frequency response, 20 Hz – 20 kHz, ±15 dB.
+fn eq_curve(ui: &mut Ui, eq: &EqSettings, rate: u32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 110.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 2.0, Color32::BLACK);
+    p.rect_stroke(rect, 2.0, Stroke::new(1.0f32, INDIGO), StrokeKind::Inside);
+    let (lo, hi, range) = (20.0f32, 20_000.0f32, 15.0f32);
+    let x_of = |f: f32| rect.left() + rect.width() * (f / lo).ln() / (hi / lo).ln();
+    let y_of = |db: f32| rect.center().y - db.clamp(-range, range) / range * rect.height() * 0.45;
+    for db in [-12.0f32, -6.0, 0.0, 6.0, 12.0] {
+        let y = y_of(db);
+        let col = if db == 0.0 { INDIGO } else { Color32::from_rgb(0x22, 0x1a, 0x3c) };
+        p.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(1.0f32, col));
+    }
+    for (f, label) in eq::BANDS.iter().zip(eq::BAND_LABELS) {
+        let x = x_of(*f);
+        p.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.0f32, Color32::from_rgb(0x22, 0x1a, 0x3c)));
+        p.text(Pos2::new(x, rect.bottom() - 2.0), Align2::CENTER_BOTTOM, label, pixel(11.0), DIM);
+    }
+    let color = if eq.enabled { TEAL } else { DIM };
+    let points: Vec<Pos2> = (0..=160)
+        .map(|i| {
+            let f = lo * (hi / lo).powf(i as f32 / 160.0);
+            let db = if eq.enabled { eq::response_db(eq, f.min(rate as f32 * 0.49), rate) } else { 0.0 };
+            Pos2::new(x_of(f), y_of(db))
+        })
+        .collect();
+    p.add(egui::Shape::line(points, Stroke::new(2.0f32, color)));
+    p.text(rect.left_top() + Vec2::new(4.0, 2.0), Align2::LEFT_TOP, "+15 dB", pixel(11.0), DIM);
+    p.text(rect.left_bottom() + Vec2::new(4.0, -14.0), Align2::LEFT_BOTTOM, "-15 dB", pixel(11.0), DIM);
 }
 
 fn vline(ui: &mut Ui) {

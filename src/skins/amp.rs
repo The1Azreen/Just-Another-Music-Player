@@ -114,14 +114,20 @@ pub fn draw(ui: &mut Ui, rect: Rect, np: &NowPlaying) -> Vec<Action> {
         actions.push(Action::Volume(f));
     }
     // PL: show / hide the playlist editor under the amp
-    let pl = at(219.0, 57.0, 46.0, 9.0);
-    let pl_resp = hotspot(ui, pl, "amp-pl");
-    p.rect_filled(pl, 0.0, if pl_resp.hovered() { INDIGO } else { INK });
-    p.rect_stroke(pl, 0.0, Stroke::new(1.0f32, YELLOW), StrokeKind::Inside);
-    p.circle_filled(pl.left_center() + Vec2::new(4.0 * s, 0.0), 1.8 * s, if np.playlist_visible { MAGENTA } else { LCD_OFF });
-    p.text(pl.center() + Vec2::new(3.0 * s, 0.0), Align2::CENTER_CENTER, "PLAYLIST", small.clone(), if np.playlist_visible { LCD_ON } else { DIM });
-    if pl_resp.clicked() {
-        actions.push(Action::TogglePlaylist);
+    // EQ opens the equalizer, PL shows / hides the playlist editor; each lamp shows its state
+    for (x, label, on, action) in [
+        (219.0, "EQ", np.eq_enabled, Action::ToggleEq),
+        (243.0, "PL", np.playlist_visible, Action::TogglePlaylist),
+    ] {
+        let b = at(x, 57.0, 22.0, 9.0);
+        let resp = hotspot(ui, b, label);
+        p.rect_filled(b, 0.0, if resp.hovered() { INDIGO } else { INK });
+        p.rect_stroke(b, 0.0, Stroke::new(1.0f32, YELLOW), StrokeKind::Inside);
+        p.circle_filled(b.left_center() + Vec2::new(4.0 * s, 0.0), 1.8 * s, if on { MAGENTA } else { LCD_OFF });
+        p.text(b.center() + Vec2::new(3.0 * s, 0.0), Align2::CENTER_CENTER, label, small.clone(), if on { LCD_ON } else { DIM });
+        if resp.clicked() {
+            actions.push(action);
+        }
     }
 
     // seek
