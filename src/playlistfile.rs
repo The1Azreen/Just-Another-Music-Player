@@ -23,7 +23,7 @@ pub fn read(path: &Path, is_audio: impl Fn(&Path) -> bool) -> Loaded {
         if !is_audio(&full) {
             continue;
         }
-        if full.exists() {
+        if crate::cue::exists(&full) {
             out.tracks.push(full);
         } else {
             out.missing += 1;
@@ -32,14 +32,9 @@ pub fn read(path: &Path, is_audio: impl Fn(&Path) -> bool) -> Loaded {
     out
 }
 
+/// UTF-8 (with or without a BOM), else the legacy code page an old `.m3u` was written in.
 fn decode(bytes: &[u8]) -> String {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        // Not UTF-8: an old .m3u in Windows-1252 / Latin-1. Latin-1 maps every byte, which is
-        // right for the accented letters such files usually contain.
-        Err(_) => bytes.iter().map(|&b| b as char).collect(),
-    }
+    crate::cue::decode_text(bytes)
 }
 
 /// The track lines of a playlist, as paths (not yet resolved against the playlist's folder).

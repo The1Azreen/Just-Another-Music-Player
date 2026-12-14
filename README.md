@@ -16,6 +16,7 @@ cover art from free online sources, but only when a file doesn't already have th
 - **Plays almost anything**: MP3, FLAC, WAV, OGG, AAC/M4A, ALAC, AIFF and more built in, plus
   Opus, WMA, APE, WavPack, DSD and others when [ffmpeg](https://ffmpeg.org/) is installed.
 - **Synced lyrics and cover art**: read from the file first, fetched online only when missing.
+  Lyrics can also float over your desktop, karaoke style.
 - **Any language**: Japanese, Chinese, Korean, Cyrillic, Greek, Thai, Arabic, Hebrew and more,
   with right-to-left text laid out correctly.
 - **Media keys**: keyboard and headset play/pause/next work in the background, and the Windows
@@ -109,6 +110,20 @@ retried the next time the song plays. Online lookups can be turned off entirely,
 **Later ▶** at the top of the Lyrics panel (0.25 s steps). The shift is remembered for that track
 and applies everywhere the current line is shown; **Reset** puts it back in sync.
 
+**Desktop lyrics.** Click **Desktop** in the Lyrics panel (or press **Ctrl+L**, or use **Settings ›
+Lyrics & covers**) to float the current line above your other windows, karaoke style: the part
+already sung turns neon yellow, and the next line waits underneath. The text has a dark outline,
+so it reads over any wallpaper or app.
+
+![Desktop lyrics](docs/screenshots/desktop-lyrics.png)
+
+- **Unlocked**, the lyrics sit on a dark panel: drag them anywhere, and use **A+** / **A-** for the
+  text size and **✕** to close.
+- **Lock** (or double-click) makes them click-through, so clicks go to the windows underneath. To
+  move them again, click **Unlock** in the Lyrics panel or untick **Locked** in Settings.
+- Without synced lyrics, the window shows the playing track's title instead.
+- The position, size and lock are remembered.
+
 ### Languages
 
 - Japanese (kana and about 6,000 kanji) is drawn in the same pixel font as the rest of the UI.
@@ -183,6 +198,13 @@ JAMP will then use that `jamp-data` folder for all of its data.
   first, since dragging works on the whole list.)
 - Type in the search box to filter by title, artist or album.
 - Adding a folder again skips tracks that are already in the playlist.
+- **CUE sheets:** an album ripped as one big file with a `.cue` sheet (`Album.flac` +
+  `Album.cue`) shows up as its separate tracks, with the titles and artists from the sheet. Add
+  the folder, the `.cue`, or the audio file itself. Tracks are cut at the exact sample, so they
+  play back to back without a gap or a click. Seeking, the waveform, ReplayGain (including
+  `REM REPLAYGAIN_*` lines in the sheet) and loudness scans all work per track. Sheets in
+  Shift-JIS or other legacy encodings are read correctly, and a sheet that still names
+  `Album.wav` after the rip was converted to FLAC finds `Album.flac`.
 - **Save and load playlists:** the **File** menu in the playlist header has **Save playlist as…**
   (an `.m3u8` other players can open too) and **Load playlist…** (replaces the playlist; **+ Add**
   appends one instead). Tracks inside the playlist's own folder are saved with relative paths, so a
@@ -202,6 +224,7 @@ JAMP will then use that `jamp-data` folder for all of its data.
 | Delete | Remove the selected track |
 | Ctrl+O | Open files |
 | Ctrl+M | Mini player on / off |
+| Ctrl+L | Desktop lyrics on / off |
 | F11 | Full-screen visualizer on / off (Esc also leaves it) |
 
 ### Settings
@@ -376,6 +399,7 @@ jamp [FILES/FOLDERS/PLAYLISTS...] [options]
   --eq                                     open the equalizer at start
   --mini                                   start as the mini player
   --visualizer                             start in the full-screen visualizer
+  --desktop-lyrics                         show desktop lyrics (with --screenshot-dir: capture them too)
   --sleep <minutes|end>                    start a sleep timer (or stop after this track)
   --size <width>x<height>                  window size, e.g. 1280x800
   --screenshot-dir <dir>                   screenshot every skin into <dir> and quit
@@ -423,6 +447,8 @@ src/
   loudness.rs   EBU R128 loudness scanning for untagged files
   discord.rs    Discord Rich Presence over Discord's local IPC pipe
   lyrics.rs     plain and LRC (time-synced) lyrics parsing
+  desklyrics.rs the floating desktop lyrics window
+  cue.rs        CUE sheet parsing and virtual tracks
   theme.rs      palette, fonts and system font fallbacks, RTL text, background, glow
   skins/        modern, amp, cd, mp3, vinyl, cassette
 ```

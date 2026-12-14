@@ -37,6 +37,9 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
 ];
 
 pub fn is_audio_file(p: &Path) -> bool {
+    if crate::cue::is_virtual(p) {
+        return true;
+    }
     p.extension()
         .and_then(|e| e.to_str())
         .map(|e| AUDIO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
@@ -163,7 +166,8 @@ impl SymphoniaBackend {
         // Decode and drop the audio between the landing point and the target, so playback
         // (and synced lyrics) start exactly where asked. Capped so a bad index can't stall us.
         let gap = (start - landed).clamp(0.0, 30.0);
-        let mut skip = (gap * rate as f64) as usize * channels.max(1) as usize;
+        // rounded, so CUE tracks split at the exact sample and join up gaplessly
+        let mut skip = (gap * rate as f64).round() as usize * channels.max(1) as usize;
         while skip > 0 {
             if skip < first.len() {
                 first.drain(..skip);
@@ -294,6 +298,17 @@ type Opened = (Box<dyn Backend>, Vec<f32>, u16, u32, bool, f64);
 /// Symphonia first; ffmpeg for whatever it can't handle. Returns (backend, first decoded chunk,
 /// channels, sample rate, via ffmpeg, position playback actually starts at).
 pub(crate) fn open_backend(path: &Path, start: f64) -> Result<Opened, String> {
+    // A track of a CUE sheet: a stretch of the album's file.
+    if crate::cue::is_virtual(path) {
+        let (sheet, i) = crate::cue::resolve(path).ok_or_else(|| format!("Can't read the CUE sheet for {}", path.display()))?;
+        let t = &sheet.tracks[i];
+        let (inner, mut first, channels, rate, ffmpeg, pos) = open_backend(&t.file, t.start + start.max(0.0))?;
+        let frame = |secs: f64| (secs * rate as f64).round() as u64;
+        let left = t.end.map(|end| frame(end).saturating_sub(frame(pos)) * channels.max(1) as u64);
+        let mut backend = CueBackend { inner, left };
+        backend.limit(&mut first);
+        return Ok((Box::new(backend), first, channels, rate, ffmpeg, (pos - t.start).max(0.0)));
+    }
     // Audio CD tracks are read straight from the drive.
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cda")) {
         let (b, first, pos) = crate::cdda::open(path, start)?;
@@ -311,6 +326,37 @@ pub(crate) fn open_backend(path: &Path, start: f64) -> Result<Opened, String> {
             let b = FfmpegBackend::open(path, start)?;
             Ok((Box::new(b), Vec::new(), 2, FFMPEG_RATE, true, start.max(0.0)))
         }
+    }
+}
+
+/// Stops another backend where a CUE track ends.
+struct CueBackend {
+    inner: Box<dyn Backend>,
+    /// Samples left until the next track; None = play to the end of the file.
+    left: Option<u64>,
+}
+
+impl CueBackend {
+    fn limit(&mut self, chunk: &mut Vec<f32>) {
+        if let Some(left) = &mut self.left {
+            chunk.truncate((*left).min(chunk.len() as u64) as usize);
+            *left -= chunk.len() as u64;
+        }
+    }
+}
+
+impl Backend for CueBackend {
+    fn next_chunk(&mut self) -> Option<Vec<f32>> {
+        if self.left == Some(0) {
+            return None;
+        }
+        let mut chunk = self.inner.next_chunk()?;
+        self.limit(&mut chunk);
+        Some(chunk)
+    }
+
+    fn is_padding(&self) -> bool {
+        self.inner.is_padding()
     }
 }
 

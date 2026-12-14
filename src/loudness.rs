@@ -252,7 +252,7 @@ pub fn load(path: &Path, cancel: &AtomicBool) -> Option<Option<Loudness>> {
     if let Some(found) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| decode(&t)) {
         return Some(found);
     }
-    if !path.exists() {
+    if !crate::cue::exists(path) {
         return None;
     }
     let result = measure(path, cancel);

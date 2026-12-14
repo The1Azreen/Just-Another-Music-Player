@@ -62,6 +62,9 @@ pub fn read_meta(path: &Path) -> TrackMeta {
     let (guess_artist, guess_title) = guess_from_filename(path);
     let mut meta = TrackMeta { title: guess_title, artist: guess_artist, codec, ..Default::default() };
 
+    if crate::cue::is_virtual(path) {
+        return crate::cue::read_meta(path).unwrap_or(meta);
+    }
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cda")) {
         return crate::cdda::read_meta(path).unwrap_or(TrackMeta { codec: "CD".into(), ..meta });
     }
@@ -121,7 +124,8 @@ fn read_replaygain(file: &lofty::file::TaggedFile) -> crate::replaygain::Info {
 
 /// Cover art embedded in the file itself (front cover preferred).
 pub fn embedded_cover(path: &Path) -> Option<Vec<u8>> {
-    let file = lofty::read_from_path(path).ok()?;
+    // a CUE track: the album file's cover
+    let file = lofty::read_from_path(crate::cue::real_file(path)).ok()?;
     let mut fallback = None;
     for tag in file.tags() {
         for pic in tag.pictures() {
@@ -138,6 +142,9 @@ pub fn embedded_cover(path: &Path) -> Option<Vec<u8>> {
 
 /// Lyrics embedded in the file's tags (USLT, LYRICS, ©lyr, ...).
 pub fn embedded_lyrics(path: &Path) -> Option<String> {
+    if crate::cue::is_virtual(path) {
+        return None; // the album file's lyrics (if any) aren't this track's
+    }
     let file = lofty::read_from_path(path).ok()?;
     file.tags()
         .iter()
@@ -147,6 +154,9 @@ pub fn embedded_lyrics(path: &Path) -> Option<String> {
 
 /// `song.lrc` / `song.txt` sitting next to `song.flac`.
 pub fn sidecar_lyrics(path: &Path) -> Option<String> {
+    if crate::cue::is_virtual(path) {
+        return None;
+    }
     ["lrc", "txt"]
         .iter()
         .map(|ext| path.with_extension(ext))

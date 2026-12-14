@@ -67,7 +67,8 @@ pub fn compute(path: &Path, cancel: &AtomicBool) -> Option<Vec<f32>> {
 /// Cache key for anything worked out from a file's audio: the path plus size and modification
 /// time, so an edited file is recomputed.
 pub fn file_key(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
+    // (a CUE track: its album file's details, plus the track number in `path`)
+    let meta = std::fs::metadata(crate::cue::real_file(path)).ok()?;
     let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in path.to_string_lossy().bytes().chain(meta.len().to_le_bytes()).chain(modified.to_le_bytes()) {

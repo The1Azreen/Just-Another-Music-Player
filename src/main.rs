@@ -4,6 +4,8 @@ mod app;
 mod audio;
 mod autoeq;
 mod cdda;
+mod cue;
+mod desklyrics;
 mod discord;
 mod eq;
 mod eqimport;
@@ -51,6 +53,7 @@ jamp [FILES/FOLDERS/PLAYLISTS...] [options]
   --eq                                     open the equalizer at start
   --mini                                   start as the mini player
   --visualizer                             start in the full-screen visualizer
+  --desktop-lyrics                         show desktop lyrics (with --screenshot-dir: capture them too)
   --size <width>x<height>                  window size, e.g. 1280x800
   --sleep <minutes|end>                    start a sleep timer (or stop after this track)
   --screenshot-dir <dir>                   screenshot every skin into <dir> and quit
@@ -69,6 +72,7 @@ fn main() -> eframe::Result {
             "--eq" => opts.open_eq = true,
             "--mini" => opts.mini = true,
             "--visualizer" => opts.visualizer = true,
+            "--desktop-lyrics" => opts.desktop_lyrics = true,
             "--sleep" => {
                 opts.sleep = match args.next().as_deref() {
                     Some("end") => Some(app::SleepStart::EndOfTrack),
@@ -100,7 +104,10 @@ fn main() -> eframe::Result {
         .with_app_id("jamp")
         .with_inner_size(size)
         .with_min_inner_size([860.0, 560.0])
-        .with_drag_and_drop(true);
+        .with_drag_and_drop(true)
+        // Needed for the desktop lyrics window to be see-through: the GL setup is shared by every
+        // window. The main window itself always paints edge to edge, so it stays opaque.
+        .with_transparent(true);
     if opts.screenshot_dir.is_some() {
         // Don't let stray clicks or keystrokes (the window pops up over whatever you're doing)
         // change volume or seek mid-capture.

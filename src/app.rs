@@ -41,6 +41,8 @@ pub struct Options {
     pub open_eq: bool,
     pub mini: bool,
     pub visualizer: bool,
+    /// Show desktop lyrics (--desktop-lyrics); with --screenshot-dir they're captured too.
+    pub desktop_lyrics: bool,
     /// Start a sleep timer (--sleep).
     pub sleep: Option<SleepStart>,
     /// Window size from --size; wins over the saved / first-run size.
@@ -72,6 +74,7 @@ struct Saved {
     hp_selected: Option<(String, String)>,
     hp_enabled: bool,
     crossfeed: eq::Crossfeed,
+    desktop_lyrics: crate::desklyrics::Settings,
     replaygain: replaygain::Settings,
     mini: bool,
     mini_on_top: bool,
@@ -104,6 +107,7 @@ impl Default for Saved {
             hp_selected: None,
             hp_enabled: true,
             crossfeed: eq::Crossfeed::Off,
+            desktop_lyrics: Default::default(),
             replaygain: replaygain::Settings::default(),
             mini: false,
             mini_on_top: true,
@@ -155,6 +159,10 @@ pub struct App {
     last_presence: Option<discord::Activity>,
     cover_url: Option<String>,
     show_settings: bool,
+    desk: crate::desklyrics::Settings,
+    desk_win: crate::desklyrics::Window,
+    /// Screenshot mode: still to capture the desktop lyrics (drawn alone, see-through).
+    desk_shot: bool,
     show_eq: bool,
     eq: EqSettings,
     hp_profiles: Vec<Correction>,
@@ -353,6 +361,9 @@ impl App {
             last_presence: None,
             cover_url: None,
             show_settings: opts.open_settings,
+            desk: crate::desklyrics::Settings { on: saved.desktop_lyrics.on || opts.desktop_lyrics, ..saved.desktop_lyrics },
+            desk_win: crate::desklyrics::Window::new(),
+            desk_shot: opts.desktop_lyrics && opts.screenshot_dir.is_some(),
             show_eq: opts.open_eq,
             eq: saved.eq,
             hp_profiles: saved.hp_profiles,
@@ -465,7 +476,7 @@ impl App {
         app.presence.configure(app.discord, &app.discord_client_id);
 
         let saved_len = saved.playlist.len();
-        let restored: Vec<PathBuf> = saved.playlist.into_iter().filter(|p| p.exists()).collect();
+        let restored: Vec<PathBuf> = saved.playlist.into_iter().filter(|p| crate::cue::exists(p)).collect();
         let nothing_missing = restored.len() == saved_len;
         let had_restored = !restored.is_empty();
         app.add_paths(restored, false, &cc.egui_ctx);
@@ -510,6 +521,7 @@ impl App {
     fn add_paths(&mut self, paths: Vec<PathBuf>, autoplay: bool, ctx: &egui::Context) {
         let (files, to_scan): (Vec<PathBuf>, Vec<PathBuf>) =
             paths.into_iter().partition(|p| audio::is_audio_file(p) && p.is_file());
+        let files = split_by_cue_sheets(files);
         let start = self.playlist.len();
         self.append(files);
         if autoplay && self.playlist.len() > start {
@@ -1601,6 +1613,7 @@ impl App {
         let mut acts = Vec::new();
         let mut toggle_mini = false;
         let mut toggle_viz = false;
+        let mut toggle_desk = false;
         let mut viz_key: Option<Option<crate::visualizer::Mode>> = None; // Some(None) = next mode
         let in_viz = self.visualizer;
         ctx.input(|i| {
@@ -1645,6 +1658,9 @@ impl App {
             if i.modifiers.command && i.key_pressed(Key::O) {
                 acts.push(Action::Open);
             }
+            if i.modifiers.command && i.key_pressed(Key::L) {
+                toggle_desk = true;
+            }
         });
         for a in acts {
             self.act(a, ctx);
@@ -1654,6 +1670,9 @@ impl App {
         }
         if toggle_viz {
             self.toggle_visualizer(ctx);
+        }
+        if toggle_desk {
+            self.desk.on = !self.desk.on;
         }
         match viz_key {
             Some(Some(m)) => self.viz_mode = m,
@@ -2411,6 +2430,15 @@ impl App {
                 }
 
                 heading(ui, "Lyrics & covers");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.desk.on, "Desktop lyrics")
+                        .on_hover_text("The current line floats above your other windows, karaoke style (Ctrl+L).");
+                    ui.add_enabled_ui(self.desk.on, |ui| {
+                        ui.checkbox(&mut self.desk.locked, "Locked")
+                            .on_hover_text("Clicks go through to the windows underneath. Unlock to move it.");
+                        ui.add(egui::Slider::new(&mut self.desk.size, crate::desklyrics::MIN_SIZE..=crate::desklyrics::MAX_SIZE).step_by(2.0).text("size"));
+                    });
+                });
                 ui.checkbox(&mut self.online, "Look up missing lyrics and covers online")
                     .on_hover_text("Only when the file has none embedded and there's no .lrc / cover.jpg beside it.");
                 ui.horizontal(|ui| {
@@ -2903,7 +2931,10 @@ impl App {
                     Origin::Online => "LRCLIB",
                     o => o.label(),
                 };
-                ui.label(RichText::new(format!("{} · {}", if lyr.synced { "synced" } else { "plain" }, src)).small().color(DIM));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} · {}", if lyr.synced { "synced" } else { "plain" }, src)).small().color(DIM));
+                    desktop_toggle(ui, &mut self.desk);
+                });
                 if lyr.synced {
                     let mut shift = self.lyrics_shift;
                     ui.horizontal(|ui| {
@@ -2959,6 +2990,69 @@ impl App {
         }
     }
 
+    /// What the desktop lyrics window shows: the current line and the next.
+    fn desktop_content(&self) -> crate::desklyrics::Content {
+        use crate::desklyrics::Content;
+        let title = self.current.and_then(|i| self.meta_of(i)).map(|m| format!("♪ {}", m.display_title()));
+        let idle = Content {
+            line: title.clone().or_else(|| (!self.desk.locked).then(|| "JAMP desktop lyrics".to_string())),
+            next: None,
+            progress: None,
+            placeholder: true,
+        };
+        let Some((lyr, _)) = self.lyrics.as_ref().filter(|(l, _)| l.synced && self.current.is_some()) else { return idle };
+        let pos = self.player.position() + self.lyrics_shift;
+        let text = |i: usize| lyr.lines.get(i).map(|(_, l)| l.trim().to_string()).filter(|l| !l.is_empty());
+        match lyr.current_line(pos) {
+            None => Content { next: lyr.lines.iter().position(|(_, l)| !l.trim().is_empty()).and_then(text), ..idle },
+            Some(i) => {
+                let start = lyr.lines[i].0.unwrap_or(pos);
+                let end = lyr.lines.get(i + 1).and_then(|(t, _)| *t).unwrap_or(start + 4.0);
+                let progress = ((pos - start) / (end - start).max(0.1)).clamp(0.0, 1.0) as f32;
+                Content {
+                    line: Some(text(i).unwrap_or_else(|| "♪".into())),
+                    next: (i + 1..lyr.lines.len()).find_map(text),
+                    progress: Some(progress),
+                    placeholder: false,
+                }
+            }
+        }
+    }
+
+    fn desktop_lyrics(&mut self, ctx: &egui::Context) {
+        if !self.desk.on {
+            self.desk_win.closed();
+            return;
+        }
+        if self.screenshot.is_some() {
+            return; // captured separately, without popping a window up over the desktop
+        }
+        let content = self.desktop_content();
+        let ev = self.desk_win.show(ctx, &self.desk, &content);
+        if ev.close {
+            self.desk.on = false;
+            self.desk_win.closed();
+        }
+        if ev.lock {
+            self.desk.locked = true;
+            self.set_status("Desktop lyrics locked: unlock them from the Lyrics panel or Settings (Ctrl+L hides them)");
+        }
+        if let Some(size) = ev.size {
+            self.desk.size = size;
+        }
+        if let Some(pos) = ev.pos {
+            self.desk.pos = Some(pos);
+        }
+    }
+
+    /// Screenshot mode's last shot: the desktop lyrics alone on a see-through background.
+    fn paint_desk_shot(&mut self, ctx: &egui::Context) {
+        let size = crate::desklyrics::window_size(self.desk.size);
+        let content = self.desktop_content();
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "desk-shot".into()));
+        crate::desklyrics::draw_lines(&painter, Rect::from_min_size(Pos2::ZERO, size), self.desk.size, &content, true);
+    }
+
     fn take_screenshots(&mut self, ctx: &egui::Context) {
         let now = self.time();
         let Some(plan) = &mut self.screenshot else { return };
@@ -2972,6 +3066,18 @@ impl App {
         });
         // egui may run a frame twice with the same input (multi-pass), so the same reply can show
         // up again: only take it while a capture is actually pending.
+        if let (Some(img), true, true, true) = (&done_one, plan.waiting, plan.queue.is_empty(), self.desk_shot) {
+            let ppp = ctx.pixels_per_point();
+            let size = crate::desklyrics::window_size(self.desk.size) * ppp;
+            let (w, h) = ((size.x as usize).min(img.width()), (size.y as usize).min(img.height()));
+            let rgba: Vec<u8> = (0..h).flat_map(|y| img.as_raw()[y * img.width() * 4..(y * img.width() + w) * 4].to_vec()).collect();
+            let path = plan.dir.join("desktop-lyrics.png");
+            let _ = image::save_buffer(&path, &rgba, w as u32, h as u32, image::ColorType::Rgba8);
+            eprintln!("saved {}", path.display());
+            self.desk_shot = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if let (Some(img), true, false) = (done_one, plan.waiting, plan.queue.is_empty()) {
             let skin = plan.queue.remove(0);
             let path = plan.dir.join(format!("{}.png", skin.label().to_lowercase()));
@@ -2980,9 +3086,17 @@ impl App {
             eprintln!("saved {}", path.display());
             plan.waiting = false;
             plan.next_at = now + 1.5;
-            match plan.queue.first() {
-                Some(s) => self.skin = *s,
-                None => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            if let Some(s) = plan.queue.first() {
+                self.skin = *s;
+            }
+            return;
+        }
+        if plan.queue.is_empty() {
+            if !self.desk_shot {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if !plan.waiting && now >= plan.next_at {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                plan.waiting = true;
             }
             return;
         }
@@ -2999,6 +3113,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// See-through where nothing is drawn: only the desktop lyrics window leaves anything
+    /// undrawn (the main window paints its night sky edge to edge).
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.track_window(ctx);
         #[cfg(windows)]
@@ -3021,6 +3141,13 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             let autoplay = self.playlist.is_empty() || !self.player.is_loaded();
             self.add_paths(dropped, autoplay, ctx);
+        }
+
+        if self.desk_shot && self.screenshot.as_ref().is_some_and(|p| p.queue.is_empty()) {
+            self.paint_desk_shot(ctx);
+            self.take_screenshots(ctx);
+            ctx.request_repaint();
+            return;
         }
 
         // the whole window is the night sky
@@ -3048,6 +3175,7 @@ impl eframe::App for App {
             self.settings_window(ctx);
             self.eq_window(ctx);
         }
+        self.desktop_lyrics(ctx);
         self.sync_presence();
         self.take_screenshots(ctx);
 
@@ -3083,6 +3211,7 @@ impl eframe::App for App {
             hp_selected: self.hp_selected.clone(),
             hp_enabled: self.hp_enabled,
             crossfeed: self.crossfeed,
+            desktop_lyrics: self.desk.clone(),
             replaygain: self.replaygain.clone(),
             mini: self.mini,
             mini_on_top: self.mini_on_top,
@@ -3263,6 +3392,39 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+/// Opened files that a CUE sheet beside them splits into tracks become those tracks.
+fn split_by_cue_sheets(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut sheets_of: HashMap<PathBuf, Vec<(PathBuf, HashSet<PathBuf>)>> = HashMap::new();
+    let mut done = HashSet::new();
+    let mut out = Vec::new();
+    for f in files {
+        let dir = f.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let sheets = sheets_of.entry(dir.clone()).or_insert_with(|| crate::cue::sheets_in(&dir));
+        match sheets.iter().find(|(_, covered)| covered.contains(&f)) {
+            Some((cue, _)) => {
+                if done.insert(cue.clone()) {
+                    out.extend(crate::cue::expand(cue));
+                }
+            }
+            None => out.push(f),
+        }
+    }
+    out
+}
+
+/// "Desktop" (on/off) and, when it's on, "Lock"/"Unlock" for the floating lyrics.
+fn desktop_toggle(ui: &mut Ui, desk: &mut crate::desklyrics::Settings) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if desk.on {
+            let label = if desk.locked { "Unlock" } else { "Lock" };
+            if ui.small_button(label).on_hover_text("Locked, clicks go through to the windows underneath").clicked() {
+                desk.locked = !desk.locked;
+            }
+        }
+        ui.toggle_value(&mut desk.on, "Desktop").on_hover_text("Show the current line on your desktop, above other windows (Ctrl+L)");
+    });
+}
+
 fn is_cd_track(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cda"))
 }
@@ -3276,12 +3438,29 @@ fn collect(p: &Path, out: &mut Batcher) {
         let Ok(rd) = std::fs::read_dir(p) else { return };
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort_by_key(|e| e.to_string_lossy().to_lowercase());
+        // An album as one file + CUE sheet: list its tracks (where the sheet sorts) and not
+        // the big file itself.
+        let sheets = crate::cue::sheets_in(p);
+        let split: HashSet<&PathBuf> = sheets.iter().flat_map(|(_, files)| files).collect();
         for e in entries {
+            if split.contains(&e) {
+                continue;
+            }
+            if e.extension().is_some_and(|x| x.eq_ignore_ascii_case("cue")) {
+                if sheets.iter().any(|(cue, _)| *cue == e) {
+                    crate::cue::expand(&e).into_iter().for_each(|t| out.push(t));
+                }
+                continue;
+            }
             collect(&e, out);
         }
         return;
     }
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext == "cue" {
+        crate::cue::expand(p).into_iter().for_each(|t| out.push(t));
+        return;
+    }
     if ext == "m3u" || ext == "m3u8" {
         let loaded = crate::playlistfile::read(p, audio::is_audio_file);
         for track in loaded.tracks {
