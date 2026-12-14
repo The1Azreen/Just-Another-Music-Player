@@ -58,8 +58,8 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
   starts with the song that just ended, and Previous / Next step back and forth through what
   you've heard.
 - Playlist with search, sorting by any column, drag-to-reorder, a play-next queue, drag and drop
-  of files and folders, `.m3u`/`.m3u8` import, repeat all / repeat one, and the playlist restored
-  on the next launch.
+  of files and folders, saving and loading `.m3u8` playlists, repeat all / repeat one, and the
+  playlist restored on the next launch.
 - Spectrum analyser and oscilloscope driven by the audio actually playing.
 - JAMP always starts at 5% volume, so it never blasts at launch.
 - **Sleep timer**: the **Zz** button in the bottom bar stops playback after 15–120 minutes
@@ -173,6 +173,11 @@ JAMP will then use that `jamp-data` folder for all of its data.
   first, since dragging works on the whole list.)
 - Type in the search box to filter by title, artist or album.
 - Adding a folder again skips tracks that are already in the playlist.
+- **Save and load playlists:** the **File** menu in the playlist header has **Save playlist as…**
+  (an `.m3u8` other players can open too) and **Load playlist…** (replaces the playlist; **+ Add**
+  appends one instead). Tracks inside the playlist's own folder are saved with relative paths, so a
+  music folder can move to another drive or PC together with its playlist. Older `.m3u` files,
+  `file:///` links and missing tracks are handled, and missing ones are reported.
 - **Clear** empties the playlist. Click it once to arm it, then again within 3 seconds to confirm.
 
 ### Keyboard shortcuts

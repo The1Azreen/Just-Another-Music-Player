@@ -10,6 +10,7 @@ mod lyrics;
 mod media;
 mod meta;
 mod online;
+mod playlistfile;
 mod replaygain;
 mod skins;
 #[cfg(windows)]

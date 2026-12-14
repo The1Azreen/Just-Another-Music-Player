@@ -176,6 +176,10 @@ pub struct App {
     /// Folder scans running in the background, and tracks they've found so far.
     scanning: usize,
     scan_found: usize,
+    /// Playlist entries that pointed at files which don't exist (reported when a scan ends).
+    scan_missing: usize,
+    /// Folder the playlist load / save dialogs last used.
+    playlist_dir: Option<PathBuf>,
     /// Start playing the first track the next scan batch delivers.
     autoplay_pending: bool,
     history: Vec<usize>,
@@ -328,6 +332,8 @@ impl App {
             disc_rx,
             scanning: 0,
             scan_found: 0,
+            scan_missing: 0,
+            playlist_dir: None,
             autoplay_pending: false,
             history: Vec::new(),
             sleep: Sleep::Off,
@@ -520,6 +526,7 @@ impl App {
         self.scan_gen.fetch_add(1, Ordering::Relaxed);
         self.scanning = 0;
         self.scan_found = 0;
+        self.scan_missing = 0;
         self.autoplay_pending = false;
         self.filter_dirty = true;
         self.replan();
@@ -935,6 +942,42 @@ impl App {
         }
     }
 
+    /// Replaces the playlist with a playlist file's tracks.
+    fn load_playlist(&mut self) {
+        let mut dialog = rfd::FileDialog::new().add_filter("Playlists", &["m3u8", "m3u"]);
+        if let Some(dir) = &self.playlist_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(file) = dialog.pick_file() else { return };
+        self.playlist_dir = file.parent().map(Path::to_path_buf);
+        self.clear();
+        self.add_paths(vec![file.clone()], false, &self.ctx_clone());
+        self.set_status(format!("Loaded {}", file.file_name().unwrap_or_default().to_string_lossy()));
+    }
+
+    /// Saves the playlist as an extended .m3u8 (relative paths for tracks beside it).
+    fn save_playlist(&mut self) {
+        let mut dialog = rfd::FileDialog::new().add_filter("Playlist", &["m3u8"]).set_file_name("Playlist.m3u8");
+        if let Some(dir) = &self.playlist_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(mut file) = dialog.save_file() else { return };
+        if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("m3u")) {
+            file.set_extension("m3u8");
+        }
+        self.playlist_dir = file.parent().map(Path::to_path_buf);
+        let tracks: Vec<(PathBuf, Option<&TrackMeta>)> =
+            self.playlist.iter().map(|p| (p.clone(), self.library.get(p))).collect();
+        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match crate::playlistfile::write(&file, &tracks) {
+            Ok(()) => {
+                let n = tracks.len();
+                self.set_status(format!("Saved {n} track{} to {name}", if n == 1 { "" } else { "s" }));
+            }
+            Err(e) => self.set_status(format!("Couldn't save {name}: {e}")),
+        }
+    }
+
     fn open_folder(&mut self) {
         if let Some(dirs) = rfd::FileDialog::new().pick_folders() {
             self.add_paths(dirs, false, &self.ctx_clone());
@@ -1006,7 +1049,8 @@ impl App {
         }
         while let Ok(msg) = self.scan_rx.try_recv() {
             match msg {
-                Scan::Batch(gen, _) | Scan::Done(gen) if gen != self.scan_gen.load(Ordering::Relaxed) => {} // cancelled
+                Scan::Batch(gen, _) | Scan::Missing(gen, _) | Scan::Done(gen) if gen != self.scan_gen.load(Ordering::Relaxed) => {} // cancelled
+                Scan::Missing(_, n) => self.scan_missing += n,
                 Scan::Batch(_, files) => {
                     let start = self.playlist.len();
                     self.scan_found += files.len();
@@ -1023,6 +1067,14 @@ impl App {
                     if self.scanning == 0 {
                         self.scan_found = 0;
                         self.autoplay_pending = false;
+                        if self.scan_missing > 0 {
+                            let n = std::mem::take(&mut self.scan_missing);
+                            self.set_status(format!(
+                                "{n} track{} in the playlist {} found",
+                                if n == 1 { "" } else { "s" },
+                                if n == 1 { "wasn't" } else { "weren't" }
+                            ));
+                        }
                     }
                 }
             }
@@ -1957,9 +2009,25 @@ impl App {
 
     fn playlist_view(&mut self, ui: &mut Ui, ctx: &egui::Context, compact: bool) {
         ui.horizontal(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search…").desired_width(ui.available_width() - 140.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search…").desired_width(ui.available_width() - 196.0));
             if r.changed() {
                 self.filter_dirty = true;
+            }
+            let mut file_action = None;
+            ui.menu_button("File", |ui| {
+                if ui.button("Load playlist…").on_hover_text("Replace the playlist with a .m3u / .m3u8 file").clicked() {
+                    file_action = Some(true);
+                    ui.close_menu();
+                }
+                if ui.add_enabled(!self.playlist.is_empty(), egui::Button::new("Save playlist as…")).clicked() {
+                    file_action = Some(false);
+                    ui.close_menu();
+                }
+            });
+            match file_action {
+                Some(true) => self.load_playlist(),
+                Some(false) => self.save_playlist(),
+                None => {}
             }
             if ui.button("+ Add").clicked() {
                 self.open_files();
@@ -2418,6 +2486,8 @@ impl eframe::App for App {
 /// Messages from folder scans, tagged with the scan generation they belong to.
 enum Scan {
     Batch(u64, Vec<PathBuf>),
+    /// Entries in a playlist file whose tracks don't exist.
+    Missing(u64, usize),
     Done(u64),
 }
 
@@ -2441,6 +2511,12 @@ impl Batcher<'_> {
         self.buf.push(path);
         if self.buf.len() >= 256 {
             self.flush();
+        }
+    }
+
+    fn missing(&mut self, n: usize) {
+        if n > 0 {
+            let _ = self.tx.send(Scan::Missing(self.gen, n));
         }
     }
 
@@ -2588,16 +2664,11 @@ fn collect(p: &Path, out: &mut Batcher) {
     }
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if ext == "m3u" || ext == "m3u8" {
-        if let Ok(text) = std::fs::read_to_string(p) {
-            let base = p.parent().unwrap_or(Path::new("."));
-            for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-                let entry = Path::new(line);
-                let full = if entry.is_absolute() { entry.to_path_buf() } else { base.join(entry) };
-                if audio::is_audio_file(&full) && full.exists() {
-                    out.push(full);
-                }
-            }
+        let loaded = crate::playlistfile::read(p, audio::is_audio_file);
+        for track in loaded.tracks {
+            out.push(track);
         }
+        out.missing(loaded.missing);
     } else if audio::is_audio_file(p) {
         out.push(p.to_path_buf());
     }
