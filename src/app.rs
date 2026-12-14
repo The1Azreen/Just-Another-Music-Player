@@ -40,6 +40,7 @@ pub struct Options {
     pub open_settings: bool,
     pub open_eq: bool,
     pub mini: bool,
+    pub visualizer: bool,
     /// Start a sleep timer (--sleep).
     pub sleep: Option<SleepStart>,
     /// Window size from --size; wins over the saved / first-run size.
@@ -69,6 +70,7 @@ struct Saved {
     replaygain: replaygain::Settings,
     mini: bool,
     mini_on_top: bool,
+    viz_mode: crate::visualizer::Mode,
     /// Per-track lyrics timing shifts in seconds, keyed by file path (only non-zero ones).
     lyrics_shifts: HashMap<String, f64>,
     /// Preferred playback device by name; None follows the system default.
@@ -96,6 +98,7 @@ impl Default for Saved {
             replaygain: replaygain::Settings::default(),
             mini: false,
             mini_on_top: true,
+            viz_mode: Default::default(),
             lyrics_shifts: HashMap::new(),
             output_device: None,
             maximized: false,
@@ -114,6 +117,10 @@ struct Viz {
     bars: Vec<f32>,
     peaks: Vec<f32>,
     wave: Vec<f32>,
+    /// Finer spectrum and longer waveform for the full-screen visualizer (only while it's open).
+    big_bars: Vec<f32>,
+    big_peaks: Vec<f32>,
+    big_wave: Vec<f32>,
 }
 
 pub struct App {
@@ -143,11 +150,16 @@ pub struct App {
     eq: EqSettings,
     /// The current track's lyrics shift (seconds earlier; negative = later).
     lyrics_shift: f64,
+    /// Full-screen visualizer on, starting it at launch (--visualizer), last mouse movement.
+    visualizer: bool,
+    start_visualizer: bool,
+    viz_last_move: f64,
     /// Open in mini mode once the window exists (last session ended in it, or --mini).
     start_mini: bool,
     replaygain: replaygain::Settings,
     mini: bool,
     mini_on_top: bool,
+    viz_mode: crate::visualizer::Mode,
     /// Per-track lyrics timing shifts in seconds, keyed by file path (only non-zero ones).
     lyrics_shifts: HashMap<String, f64>,
     /// Preferred playback device by name; None follows the system default.
@@ -318,6 +330,10 @@ impl App {
             replaygain: saved.replaygain,
             mini: false,
             mini_on_top: saved.mini_on_top,
+            viz_mode: saved.viz_mode,
+            visualizer: false,
+            start_visualizer: opts.visualizer,
+            viz_last_move: 0.0,
             lyrics_shifts: saved.lyrics_shifts,
             output_device: saved.output_device.clone(),
             output_devices: Vec::new(),
@@ -376,7 +392,14 @@ impl App {
             extras_loading: false,
             last_lyric_line: None,
             right_tab_lyrics: false,
-            viz: Viz { bars: vec![0.0; BANDS], peaks: vec![0.0; BANDS], wave: Vec::new() },
+            viz: Viz {
+                bars: vec![0.0; BANDS],
+                peaks: vec![0.0; BANDS],
+                wave: Vec::new(),
+                big_bars: vec![0.0; crate::visualizer::BANDS],
+                big_peaks: vec![0.0; crate::visualizer::BANDS],
+                big_wave: Vec::new(),
+            },
             anim: Anim { cd_lid: 1.0, arm_lift: 1.0, ..Default::default() },
             started: Instant::now(),
             last_frame: 0.0,
@@ -1167,6 +1190,20 @@ impl App {
         }
         let tail = &samples[samples.len().saturating_sub(512)..];
         self.viz.wave = if self.player.is_playing() { tail.iter().step_by(2).copied().collect() } else { Vec::new() };
+
+        if self.visualizer {
+            let playing = self.player.is_playing();
+            let samples = self.player.recent_samples(4096);
+            let n = crate::visualizer::BANDS;
+            let fresh = if playing { audio::spectrum_n(&samples, n, rate, 2048) } else { vec![0.0; n] };
+            for i in 0..n {
+                let b = &mut self.viz.big_bars[i];
+                *b = if fresh[i] > *b { *b + (fresh[i] - *b) * 0.6 } else { (*b - dt * 1.4).max(fresh[i]) };
+                let pk = &mut self.viz.big_peaks[i];
+                *pk = if *b > *pk { *b } else { (*pk - dt * 0.35).max(0.0) };
+            }
+            self.viz.big_wave = if playing { samples[samples.len().saturating_sub(2048)..].to_vec() } else { Vec::new() };
+        }
     }
 
     fn update_anim(&mut self, dt: f32) {
@@ -1202,7 +1239,24 @@ impl App {
         }
         let mut acts = Vec::new();
         let mut toggle_mini = false;
+        let mut toggle_viz = false;
+        let mut viz_key: Option<Option<crate::visualizer::Mode>> = None; // Some(None) = next mode
+        let in_viz = self.visualizer;
         ctx.input(|i| {
+            if i.key_pressed(Key::F11) || (in_viz && i.key_pressed(Key::Escape)) {
+                toggle_viz = true;
+            }
+            if in_viz {
+                use crate::visualizer::Mode;
+                if i.key_pressed(Key::Tab) {
+                    viz_key = Some(None);
+                }
+                for (key, mode) in [(Key::Num1, Mode::Bars), (Key::Num2, Mode::Scope), (Key::Num3, Mode::Radial)] {
+                    if i.key_pressed(key) {
+                        viz_key = Some(Some(mode));
+                    }
+                }
+            }
             if i.key_pressed(Key::Space) {
                 acts.push(Action::Toggle);
             }
@@ -1236,6 +1290,14 @@ impl App {
         }
         if toggle_mini {
             self.toggle_mini(ctx);
+        }
+        if toggle_viz {
+            self.toggle_visualizer(ctx);
+        }
+        match viz_key {
+            Some(Some(m)) => self.viz_mode = m,
+            Some(None) => self.viz_mode = self.viz_mode.next(),
+            None => {}
         }
         if ctx.input(|i| i.key_pressed(Key::Delete)) {
             if let Some(s) = self.selected {
@@ -1309,6 +1371,9 @@ impl App {
                 if ui.add(egui::Button::new("Settings").selected(self.show_settings)).clicked() {
                     self.show_settings = !self.show_settings;
                 }
+                if ui.button("Visualizer").on_hover_text("Full-screen visualizer (F11)").clicked() {
+                    self.enter_visualizer(&ui.ctx().clone());
+                }
                 if ui.button("Mini").on_hover_text("Mini player (Ctrl+M)").clicked() {
                     self.toggle_mini(&ui.ctx().clone());
                 }
@@ -1356,7 +1421,10 @@ impl App {
             }
             return;
         }
-        if self.mini {
+        if std::mem::take(&mut self.start_visualizer) {
+            self.enter_visualizer(ctx);
+        }
+        if self.mini || self.visualizer {
             return; // keep the full player's size and maximized state for when we leave
         }
         let (maximized, minimized, inner) = ctx.input(|i| {
@@ -1736,6 +1804,79 @@ impl App {
         }
         if restore {
             self.exit_mini(ctx);
+        }
+    }
+
+    /// Full-screen visualizer; the overlay fades after 3 s without mouse movement.
+    fn visualizer_view(&mut self, ctx: &egui::Context) {
+        use crate::visualizer::{self as viz, Click};
+        let now = self.time();
+        let (moved, double) = ctx.input(|i| {
+            (i.pointer.delta() != Vec2::ZERO || i.pointer.any_down(), i.pointer.button_double_clicked(egui::PointerButton::Primary))
+        });
+        if moved || self.viz_last_move == 0.0 {
+            self.viz_last_move = now;
+        }
+        // Screenshots keep the overlay (nobody moves the mouse during a capture).
+        let overlay = if self.screenshot.is_some() { 1.0 } else { (1.0 - ((now - self.viz_last_move - 3.0) / 0.5) as f32).clamp(0.0, 1.0) };
+        if overlay <= 0.0 {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+        let mut clicks = Vec::new();
+        egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
+            let np = self.now_playing();
+            let frame = viz::Frame {
+                mode: self.viz_mode,
+                bars: &self.viz.big_bars,
+                peaks: &self.viz.big_peaks,
+                wave: &self.viz.big_wave,
+                np: &np,
+                overlay,
+            };
+            clicks = viz::draw(ui, &frame);
+        });
+        let dur = self.duration();
+        for c in clicks {
+            match c {
+                Click::Mode(m) => self.viz_mode = m,
+                Click::Exit => self.exit_visualizer(ctx),
+                Click::Seek(f) => self.act(Action::Seek(f as f64 * dur), ctx),
+            }
+        }
+        if double {
+            self.exit_visualizer(ctx);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100)); // keep fading when idle
+    }
+
+    fn toggle_visualizer(&mut self, ctx: &egui::Context) {
+        if self.visualizer {
+            self.exit_visualizer(ctx);
+        } else {
+            self.enter_visualizer(ctx);
+        }
+    }
+
+    fn enter_visualizer(&mut self, ctx: &egui::Context) {
+        if self.visualizer {
+            return;
+        }
+        self.exit_mini(ctx);
+        self.visualizer = true;
+        self.viz_last_move = 0.0;
+        // Screenshot runs stay in their window so the README images keep their size.
+        if self.screenshot.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        }
+    }
+
+    fn exit_visualizer(&mut self, ctx: &egui::Context) {
+        if !self.visualizer {
+            return;
+        }
+        self.visualizer = false;
+        if self.screenshot.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
     }
 
@@ -2489,7 +2630,9 @@ impl eframe::App for App {
         // the whole window is the night sky
         paint_night_sky(&ctx.layer_painter(egui::LayerId::background()), ctx.screen_rect(), now);
 
-        if self.mini {
+        if self.visualizer {
+            self.visualizer_view(ctx);
+        } else if self.mini {
             self.mini_view(ctx);
         } else {
             self.full_view(ctx);
@@ -2505,8 +2648,10 @@ impl eframe::App for App {
             }
         }
 
-        self.settings_window(ctx);
-        self.eq_window(ctx);
+        if !self.visualizer {
+            self.settings_window(ctx);
+            self.eq_window(ctx);
+        }
         self.sync_presence();
         self.take_screenshots(ctx);
 
@@ -2541,6 +2686,7 @@ impl eframe::App for App {
             replaygain: self.replaygain.clone(),
             mini: self.mini,
             mini_on_top: self.mini_on_top,
+            viz_mode: self.viz_mode,
             lyrics_shifts: self.lyrics_shifts.clone(),
             output_device: self.output_device.clone(),
             window_size: self.window_size.map(|s| [s.x, s.y]),

@@ -16,6 +16,7 @@ mod skins;
 #[cfg(windows)]
 mod taskbar;
 mod theme;
+mod visualizer;
 mod waveform;
 
 use std::path::PathBuf;
@@ -46,6 +47,7 @@ jamp [FILES/FOLDERS/PLAYLISTS...] [options]
   --settings                               open the settings window at start
   --eq                                     open the equalizer at start
   --mini                                   start as the mini player
+  --visualizer                             start in the full-screen visualizer
   --size <width>x<height>                  window size, e.g. 1280x800
   --sleep <minutes|end>                    start a sleep timer (or stop after this track)
   --screenshot-dir <dir>                   screenshot every skin into <dir> and quit
@@ -63,6 +65,7 @@ fn main() -> eframe::Result {
             "--settings" => opts.open_settings = true,
             "--eq" => opts.open_eq = true,
             "--mini" => opts.mini = true,
+            "--visualizer" => opts.visualizer = true,
             "--sleep" => {
                 opts.sleep = match args.next().as_deref() {
                     Some("end") => Some(app::SleepStart::EndOfTrack),

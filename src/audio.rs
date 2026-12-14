@@ -824,35 +824,46 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 
 /// Log-spaced band levels in 0..=1 from the latest 1024 samples.
 pub fn spectrum(samples: &[f32], bands: usize, sample_rate: u32) -> Vec<f32> {
-    const N: usize = 1024;
-    if samples.len() < N || bands == 0 {
+    spectrum_n(samples, bands, sample_rate, 1024)
+}
+
+/// Like `spectrum`, over the latest `n` samples (`n` a power of two).
+pub fn spectrum_n(samples: &[f32], bands: usize, sample_rate: u32, n: usize) -> Vec<f32> {
+    if samples.len() < n || bands == 0 {
         return vec![0.0; bands];
     }
-    let src = &samples[samples.len() - N..];
+    let src = &samples[samples.len() - n..];
     let mut re: Vec<f32> = src
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (N - 1) as f32).cos();
+            let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos();
             s * w
         })
         .collect();
-    let mut im = vec![0.0; N];
+    let mut im = vec![0.0; n];
     fft(&mut re, &mut im);
 
-    let bin_hz = sample_rate as f32 / N as f32;
+    let bin_hz = sample_rate as f32 / n as f32;
     let (lo, hi) = (50.0f32, 16_000.0f32.min(sample_rate as f32 / 2.0));
     (0..bands)
         .map(|b| {
             let f0 = lo * (hi / lo).powf(b as f32 / bands as f32);
             let f1 = lo * (hi / lo).powf((b + 1) as f32 / bands as f32);
-            let i0 = ((f0 / bin_hz) as usize).clamp(1, N / 2 - 1);
-            let i1 = ((f1 / bin_hz) as usize).clamp(i0 + 1, N / 2);
-            let peak = (i0..i1)
-                .map(|i| (re[i] * re[i] + im[i] * im[i]).sqrt())
-                .fold(0.0f32, f32::max);
+            let mag = |i: usize| (re[i] * re[i] + im[i] * im[i]).sqrt();
+            let peak = if (f1 - f0) < bin_hz {
+                // Narrower than one FFT bin (the low end): interpolate at the band's centre,
+                // or neighbouring bands would all read the same bin and show as flat steps.
+                let c = ((f0 * f1).sqrt() / bin_hz).clamp(1.0, (n / 2 - 2) as f32);
+                let (i, t) = (c.floor() as usize, c.fract());
+                mag(i) * (1.0 - t) + mag(i + 1) * t
+            } else {
+                let i0 = ((f0 / bin_hz) as usize).clamp(1, n / 2 - 1);
+                let i1 = ((f1 / bin_hz) as usize).clamp(i0 + 1, n / 2);
+                (i0..i1).map(mag).fold(0.0f32, f32::max)
+            };
             // ~60 dB range mapped to 0..1, with a gentle tilt so highs aren't always flat.
-            let db = 20.0 * (peak / (N as f32 / 4.0) + 1e-9).log10() + 4.0 * b as f32 / bands as f32 * 3.0;
+            let db = 20.0 * (peak / (n as f32 / 4.0) + 1e-9).log10() + 4.0 * b as f32 / bands as f32 * 3.0;
             ((db + 60.0) / 60.0).clamp(0.0, 1.0)
         })
         .collect()
@@ -992,5 +1003,27 @@ mod cd_clock_tests {
         }
         assert!(heard > 0, "real audio after the spin-up");
         assert!(state.frames_played.load(Ordering::Relaxed) > 0);
+    }
+}
+
+#[cfg(test)]
+mod spectrum_detail_tests {
+    use super::*;
+
+    #[test]
+    fn low_bands_are_not_flat_steps() {
+        // 60 Hz + 110 Hz bass tones: in a 96-band view the low bands must vary, not repeat
+        let rate = 44_100;
+        let s: Vec<f32> = (0..4096)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                0.4 * (2.0 * std::f32::consts::PI * 60.0 * t).sin() + 0.4 * (2.0 * std::f32::consts::PI * 110.0 * t).sin()
+            })
+            .collect();
+        let bands = spectrum_n(&s, 96, rate, 2048);
+        let low = &bands[..12];
+        let mut distinct: Vec<f32> = low.to_vec();
+        distinct.dedup();
+        assert!(distinct.len() >= 10, "low bands collapsed into steps: {low:?}");
     }
 }

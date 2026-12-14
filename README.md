@@ -49,6 +49,8 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
   starts the instant it finishes, so live albums and DJ mixes play without breaks. (Applies
   between tracks with the same sample rate and channel count; others change over normally.)
 - **Audio CDs** (Windows): play CDs straight from the drive, with track names from MusicBrainz.
+- **Full-screen visualizer**: big spectrum bars, an oscilloscope, or the cover art with the
+  spectrum radiating around it.
 - **Mini player**: a small always-on-top strip with cover, title, seek bar and controls.
 - **ReplayGain**: tracks play at a consistent loudness using the gain stored in their tags
   (track or album mode, with clipping protection). See [ReplayGain](#replaygain).
@@ -195,6 +197,7 @@ JAMP will then use that `jamp-data` folder for all of its data.
 | Delete | Remove the selected track |
 | Ctrl+O | Open files |
 | Ctrl+M | Mini player on / off |
+| F11 | Full-screen visualizer on / off (Esc also leaves it) |
 
 ### Settings
 
@@ -227,6 +230,22 @@ On Windows, JAMP plays audio CDs directly from the drive. Windows shows a CD's t
   The names are cached per disc; lyrics and cover art then follow as for any other track.
 - While the drive spins up, playback waits on silence without freezing the window, and the clock
   and synced lyrics stay exact.
+
+### Full-screen visualizer
+
+![The full-screen visualizer in Radial view](docs/screenshots/visualizer.png)
+
+Click **Visualizer** at the top of the window (or press **F11**) for a full-screen light show
+driven by the music:
+
+- **Bars**: 96 frequency bars with falling peaks and a reflection.
+- **Scope**: a glowing oscilloscope line, steadied so it doesn't jitter.
+- **Radial**: the album cover spinning in the middle with the spectrum radiating around it.
+
+Switch views with **Tab**, the **1** / **2** / **3** keys or the buttons in the corner. The
+title, time and buttons fade away after a few seconds without mouse movement (the current synced
+lyric stays). Space, the arrow keys, N and B still control playback. **Esc**, **F11** or a
+double-click returns to the normal window.
 
 ### Mini player
 
@@ -308,6 +327,7 @@ jamp [FILES/FOLDERS/PLAYLISTS...] [options]
   --settings                               open the settings window at start
   --eq                                     open the equalizer at start
   --mini                                   start as the mini player
+  --visualizer                             start in the full-screen visualizer
   --sleep <minutes|end>                    start a sleep timer (or stop after this track)
   --size <width>x<height>                  window size, e.g. 1280x800
   --screenshot-dir <dir>                   screenshot every skin into <dir> and quit
