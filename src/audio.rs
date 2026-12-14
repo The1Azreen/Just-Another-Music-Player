@@ -293,7 +293,7 @@ type Opened = (Box<dyn Backend>, Vec<f32>, u16, u32, bool, f64);
 
 /// Symphonia first; ffmpeg for whatever it can't handle. Returns (backend, first decoded chunk,
 /// channels, sample rate, via ffmpeg, position playback actually starts at).
-fn open_backend(path: &Path, start: f64) -> Result<Opened, String> {
+pub(crate) fn open_backend(path: &Path, start: f64) -> Result<Opened, String> {
     // Audio CD tracks are read straight from the drive.
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cda")) {
         let (b, first, pos) = crate::cdda::open(path, start)?;

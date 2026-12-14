@@ -16,6 +16,7 @@ mod skins;
 #[cfg(windows)]
 mod taskbar;
 mod theme;
+mod waveform;
 
 use std::path::PathBuf;
 

@@ -59,6 +59,8 @@ struct Saved {
     repeat: Repeat,
     online: bool,
     glow: bool,
+    /// Draw the seek bar as the track's waveform.
+    waveform: bool,
     discord: bool,
     discord_client_id: String,
     /// Last un-maximized window size, in points.
@@ -86,6 +88,7 @@ impl Default for Saved {
             repeat: Repeat::All,
             online: true,
             glow: true,
+            waveform: true,
             discord: false,
             discord_client_id: String::new(),
             window_size: None,
@@ -124,6 +127,12 @@ pub struct App {
     repeat: Repeat,
     online: bool,
     glow: bool,
+    show_waveform: bool,
+    /// The current track's waveform (once computed), its worker's results, and a cancel flag.
+    wave: Option<(PathBuf, Vec<f32>)>,
+    wave_tx: Sender<(PathBuf, Option<Vec<f32>>)>,
+    wave_rx: Receiver<(PathBuf, Option<Vec<f32>>)>,
+    wave_cancel: Arc<std::sync::atomic::AtomicBool>,
     discord: bool,
     discord_client_id: String,
     presence: discord::Presence,
@@ -256,6 +265,7 @@ impl App {
         });
         let (extras_tx, extras_rx) = channel();
         let (scan_tx, scan_rx) = channel();
+        let (wave_tx, wave_rx) = channel();
         let (disc_tx, disc_rx) = channel();
 
         let mut player = Player::new(saved.output_device.as_deref());
@@ -292,6 +302,11 @@ impl App {
             repeat: saved.repeat,
             online: saved.online,
             glow: saved.glow,
+            show_waveform: saved.waveform,
+            wave: None,
+            wave_tx,
+            wave_rx,
+            wave_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             discord: saved.discord,
             discord_client_id: saved.discord_client_id,
             presence: discord::Presence::new(),
@@ -547,6 +562,31 @@ impl App {
         true
     }
 
+    /// Works out the track's waveform for the seek bar on a worker thread (cached per file).
+    fn start_waveform(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.wave_cancel.store(true, Ordering::Relaxed); // the previous track's, if still running
+        if self.wave.as_ref().is_some_and(|(p, _)| *p == path) {
+            return; // same track again (repeat-one): already have it
+        }
+        self.wave = None;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.wave_cancel = cancel.clone();
+        let (tx, ctx) = (self.wave_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let wave = crate::waveform::load(&path, &cancel);
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send((path, wave));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// The waveform to draw for the playing track, if it's ready and switched on.
+    fn current_wave(&self) -> Option<&[f32]> {
+        let current = self.current.and_then(|i| self.playlist.get(i))?;
+        self.wave.as_ref().filter(|(p, _)| self.show_waveform && p == current).map(|(_, w)| w.as_slice())
+    }
+
     /// Finds lyrics and cover art for a track on a worker thread (`meta` None = read it fresh).
     fn spawn_extras(&mut self, path: PathBuf, meta: Option<TrackMeta>, ctx: &egui::Context) {
         let online = self.online;
@@ -598,6 +638,7 @@ impl App {
         self.extras_loading = true;
 
         let meta = self.library.get(&path).cloned().filter(|m| m.tagged || m.duration.is_some());
+        self.start_waveform(path.clone(), ctx);
         self.spawn_extras(path, meta, ctx);
 
         let title = self.meta_of(idx).map(|m| m.display_title()).unwrap_or_default();
@@ -1026,6 +1067,11 @@ impl App {
             if self.player.is_loaded() && self.duration() > 0.0 {
                 self.player.seek(t);
                 self.pending_seek = None;
+            }
+        }
+        while let Ok((path, wave)) = self.wave_rx.try_recv() {
+            if self.current.and_then(|i| self.playlist.get(i)) == Some(&path) {
+                self.wave = wave.map(|w| (path, w));
             }
         }
         let mut devices_changed = false;
@@ -1638,11 +1684,20 @@ impl App {
                             // seek rail with the time beside it
                             let (row, _) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::hover());
                             let time = format!("{} / {}", fmt_time(np.pos), fmt_time(np.dur));
-                            let rail = Rect::from_min_max(
-                                Pos2::new(row.left() + 2.0, row.center().y - 3.0),
-                                Pos2::new(row.right() - 86.0, row.center().y + 3.0),
-                            );
-                            if let Some(f) = skins::seek_rail(ui, rail, np.progress(), INDIGO, YELLOW, WHITE) {
+                            let seek = match self.current_wave() {
+                                Some(wave) => {
+                                    let area = Rect::from_min_max(Pos2::new(row.left() + 2.0, row.top()), Pos2::new(row.right() - 86.0, row.bottom()));
+                                    skins::waveform_rail(ui, area, wave, np.progress(), YELLOW, INDIGO, WHITE)
+                                }
+                                None => {
+                                    let rail = Rect::from_min_max(
+                                        Pos2::new(row.left() + 2.0, row.center().y - 3.0),
+                                        Pos2::new(row.right() - 86.0, row.center().y + 3.0),
+                                    );
+                                    skins::seek_rail(ui, rail, np.progress(), INDIGO, YELLOW, WHITE)
+                                }
+                            };
+                            if let Some(f) = seek {
                                 acts.push(Action::Seek(f as f64 * np.dur));
                             }
                             ui.painter().text(row.right_center(), Align2::RIGHT_CENTER, time, pixel(12.0), TEAL);
@@ -1749,6 +1804,7 @@ impl App {
                 if ui.checkbox(&mut self.glow, "Neon glow (HDR-style bloom)").changed() {
                     set_glow(self.glow);
                 }
+                ui.checkbox(&mut self.show_waveform, "Waveform seek bar");
 
                 heading(ui, "Output");
                 let mut choice = self.output_device.clone();
@@ -1970,9 +2026,19 @@ impl App {
             let right_w = 140.0 + 120.0 + tg.size().x + 40.0;
             let w = (ui.available_width() - right_w).max(120.0);
             let (rail, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
-            let r = Rect::from_center_size(rail.center(), Vec2::new(rail.width(), 8.0));
-            ui.painter().rect_filled(r.expand(2.0), 2.0, INK);
-            if let Some(f) = skins::seek_rail(ui, r, np.progress(), INK, YELLOW, WHITE) {
+            let seek = match self.current_wave() {
+                Some(wave) => {
+                    let r = rail.shrink2(Vec2::new(0.0, 1.0));
+                    ui.painter().rect_filled(r, 3.0, INK);
+                    skins::waveform_rail(ui, r.shrink2(Vec2::new(4.0, 2.0)), wave, np.progress(), YELLOW, Color32::from_rgb(0x4a, 0x3c, 0x7a), WHITE)
+                }
+                None => {
+                    let r = Rect::from_center_size(rail.center(), Vec2::new(rail.width(), 8.0));
+                    ui.painter().rect_filled(r.expand(2.0), 2.0, INK);
+                    skins::seek_rail(ui, r, np.progress(), INK, YELLOW, WHITE)
+                }
+            };
+            if let Some(f) = seek {
                 acts.push(Action::Seek(f as f64 * np.dur));
             }
             ui.label(RichText::new(time).color(INK));
@@ -2468,6 +2534,7 @@ impl eframe::App for App {
             repeat: self.repeat,
             online: self.online,
             glow: self.glow,
+            waveform: self.show_waveform,
             discord: self.discord,
             discord_client_id: self.discord_client_id.clone(),
             eq: self.eq.clone(),

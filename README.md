@@ -61,6 +61,9 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
   of files and folders, saving and loading `.m3u8` playlists, repeat all / repeat one, and the
   playlist restored on the next launch.
 - Spectrum analyser and oscilloscope driven by the audio actually playing.
+- **Waveform seek bar**: the bottom bar (and the mini player) shows the song's waveform, lit up to
+  the current position; click or drag it to seek. It's worked out in the background the first
+  time a song plays and cached after that. (CD tracks keep the plain bar.)
 - JAMP always starts at 5% volume, so it never blasts at launch.
 - **Sleep timer**: the **Zz** button in the bottom bar stops playback after 15–120 minutes
   (fading out over the last 10 seconds) or at the end of the current track.
@@ -199,7 +202,7 @@ JAMP will then use that `jamp-data` folder for all of its data.
 
 Open **Settings** from the top-right of the window.
 
-- **Look**: turn the neon glow on or off.
+- **Look**: turn the neon glow and the waveform seek bar on or off.
 - **Output**: choose where sound plays: speakers, headphones, a USB DAC, HDMI and so on.
   Switching happens mid-song without losing your place. **System default** follows Windows'
   default device when it changes (for example when you plug in headphones). If your chosen

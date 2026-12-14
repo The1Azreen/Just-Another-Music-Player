@@ -284,6 +284,43 @@ pub fn seek_rail(ui: &mut Ui, rect: Rect, frac: f32, track: Color32, fill: Color
     None
 }
 
+/// A seek bar drawn as the track's waveform: mirrored bars, the played part in `played`, the
+/// rest in `rest`, and a playhead. Returns the fraction clicked or dragged to, like `seek_rail`.
+pub fn waveform_rail(ui: &mut Ui, rect: Rect, wave: &[f32], frac: f32, played: Color32, rest: Color32, head: Color32) -> Option<f32> {
+    let id = ui.id().with(("wave", rect.min.x as i32, rect.min.y as i32));
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    let mut f = frac;
+    if let Some(pos) = resp.interact_pointer_pos() {
+        f = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    if !wave.is_empty() {
+        let (bar, gap) = (2.0, 1.0);
+        let n = ((rect.width() + gap) / (bar + gap)).floor().max(1.0) as usize;
+        let (mid, half) = (rect.center().y, rect.height() * 0.5);
+        for i in 0..n {
+            let a = i * wave.len() / n;
+            let b = ((i + 1) * wave.len() / n).max(a + 1).min(wave.len());
+            let v = wave[a..b].iter().fold(0.0f32, |m, x| m.max(*x));
+            let h = (v * half).max(0.75); // silence still shows as a thin line
+            let x = rect.left() + i as f32 * (bar + gap);
+            let col = if (x + bar * 0.5 - rect.left()) / rect.width() <= f { played } else { rest };
+            p.rect_filled(Rect::from_min_max(Pos2::new(x, mid - h), Pos2::new(x + bar, mid + h)), 0.0, col);
+        }
+    }
+    let hx = rect.left() + rect.width() * f;
+    let head_rect = Rect::from_min_max(Pos2::new(hx - 1.0, rect.top()), Pos2::new(hx + 1.0, rect.bottom()));
+    glow_fill(p, head_rect, head, 3.0);
+    p.rect_filled(head_rect, 0.0, head);
+    if resp.drag_stopped() || resp.clicked() {
+        return Some(f);
+    }
+    None
+}
+
 /// Scrolling text clipped to `rect`.
 pub fn marquee(p: &egui::Painter, rect: Rect, text: &str, font: egui::FontId, color: Color32, time: f64) {
     let galley = p.layout_no_wrap(visual(text).into_owned(), font, color);
