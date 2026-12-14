@@ -240,6 +240,15 @@ fn get_json(agent: &ureq::Agent, url: &str, query: &[(&str, &str)]) -> Lookup<Va
     }
 }
 
+/// Downloads a URL the user explicitly asked for (e.g. an AutoEq profile).
+pub fn download(url: &str) -> Result<Vec<u8>, String> {
+    match get_bytes(&agent(), url) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err("not found on the server".into()),
+        Err(Unreachable) => Err("couldn't reach the server (offline?)".into()),
+    }
+}
+
 fn get_bytes(agent: &ureq::Agent, url: &str) -> Lookup<Vec<u8>> {
     let Some(resp) = get(agent, url, &[])? else { return Ok(None) };
     let mut buf = Vec::new();

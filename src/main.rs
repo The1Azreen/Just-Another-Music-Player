@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod autoeq;
 mod cdda;
 mod discord;
 mod eq;

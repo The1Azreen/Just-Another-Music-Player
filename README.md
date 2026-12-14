@@ -56,6 +56,9 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
   (track or album mode, with clipping protection). See [ReplayGain](#replaygain).
 - **10-band equalizer** with presets, a live response curve and clipping protection (see
   [Equalizer](#equalizer)).
+- **Headphone correction**: search [AutoEq](https://github.com/jaakkopasanen/AutoEq)'s
+  thousands of headphone and IEM profiles, or import your own, to flatten your headphones'
+  sound. See [Headphone correction](#headphone-correction).
 - **Shuffle without repeats**: every track plays once before any repeats, a new round never
   starts with the song that just ended, and Previous / Next step back and forth through what
   you've heard.
@@ -278,7 +281,7 @@ MusicBrainz Picard or `loudgain` can add the tags to files that lack them.
 
 ### Equalizer
 
-![The equalizer with the Rock preset](docs/screenshots/equalizer.png)
+![The equalizer with HD 560S headphone correction and the Rock preset](docs/screenshots/equalizer.png)
 
 Open it with **EQ** at the top of the window (or the **EQ** button on the Amp skin).
 
@@ -291,6 +294,26 @@ Open it with **EQ** at the top of the window (or the **EQ** button on the Amp sk
 - Double-click a slider to reset it to 0 dB. Changes apply while the music plays, and the EQ is
   remembered between sessions.
 - When the EQ is off or flat, the audio passes through untouched.
+
+### Headphone correction
+
+Every headphone and IEM colours the sound a little. A correction profile undoes that, aiming
+for a neutral target (Harman for most AutoEq results). It sits at the top of the
+**EQ** window, and it's applied *before* the 10-band EQ, so the graphic EQ stays free for taste.
+
+- **Search AutoEq**: type your model (e.g. `HD 560S`, `hd560s` or `moondrop aria`) and click
+  **Use** next to a result. The list comes from the
+  [AutoEq](https://github.com/jaakkopasanen/AutoEq) project and is cached for a week.
+  Where a model has several measurements, oratory1990's is listed first.
+- **Import file…**: load any `ParametricEQ.txt` in the AutoEq / Equalizer APO format
+  (`Preamp: -6.6 dB`, `Filter 1: ON PK Fc 100 Hz Gain 3.0 dB Q 0.70`). Peak, low-shelf and
+  high-shelf filters are supported.
+- Keep as many profiles as you like and switch between them in the dropdown; **Correct my
+  headphones** turns correction on or off.
+- **Only on** *(device name)* ties a profile to the current output device, so it switches on
+  automatically when you pick those headphones under Settings and off for your speakers.
+- The curve shows the correction in magenta and the total (correction + EQ) in teal. The
+  profile's own preamp keeps the corrected sound from clipping.
 
 ### Discord Rich Presence
 
@@ -369,6 +392,8 @@ src/
   audio.rs      Symphonia / ffmpeg decoding, audio output, visualiser feed, FFT
   meta.rs       tag reading (lofty), embedded and local covers/lyrics
   online.rs     LRCLIB / iTunes / MusicBrainz lookups and the disk cache
+  eq.rs         10-band EQ and headphone correction (biquad filters)
+  autoeq.rs     AutoEq index search and profile download
   discord.rs    Discord Rich Presence over Discord's local IPC pipe
   lyrics.rs     plain and LRC (time-synced) lyrics parsing
   theme.rs      palette, fonts and system font fallbacks, RTL text, background, glow
@@ -379,6 +404,8 @@ src/
 
 - Visual design based on [The1Azreen's personal site](https://the1azreen.neocities.org/).
 - Font: PixelMplus12 by itouhiro, under the [M+ FONT LICENSE](assets/fonts/LICENSE-MPLUS.txt).
+- Headphone correction profiles from [AutoEq](https://github.com/jaakkopasanen/AutoEq) by
+  Jaakko Pasanen and the measurers it credits (oratory1990, crinacle and others).
 - Lyrics from [LRCLIB](https://lrclib.net/); cover art from the iTunes Search API,
   [MusicBrainz](https://musicbrainz.org/) and the [Cover Art Archive](https://coverartarchive.org/).
 - Built with [egui/eframe](https://github.com/emilk/egui),

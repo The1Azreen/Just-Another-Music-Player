@@ -724,6 +724,11 @@ impl Player {
         }
     }
 
+    /// Headphone correction to apply (None = off); takes effect within one chunk.
+    pub fn set_correction(&self, correction: Option<&crate::eq::Correction>) {
+        self.eq.set_correction(correction);
+    }
+
     /// Applies to the playing track within one chunk, and to every track after it.
     pub fn set_eq(&self, settings: &EqSettings) {
         self.eq.set(settings);

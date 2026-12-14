@@ -9,7 +9,7 @@ use egui::{Align2, Color32, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind
 
 use crate::audio::{self, Player};
 use crate::discord;
-use crate::eq::{self, EqSettings};
+use crate::eq::{self, Correction, EqSettings};
 use crate::replaygain::{self, Mode as RgMode};
 use crate::lyrics::Lyrics;
 use crate::meta::{self, TrackMeta};
@@ -67,6 +67,10 @@ struct Saved {
     /// Last un-maximized window size, in points.
     window_size: Option<[f32; 2]>,
     eq: EqSettings,
+    /// Headphone correction profiles, the chosen one (by name + source), and on/off.
+    hp_profiles: Vec<Correction>,
+    hp_selected: Option<(String, String)>,
+    hp_enabled: bool,
     replaygain: replaygain::Settings,
     mini: bool,
     mini_on_top: bool,
@@ -95,6 +99,9 @@ impl Default for Saved {
             discord_client_id: String::new(),
             window_size: None,
             eq: EqSettings::default(),
+            hp_profiles: Vec::new(),
+            hp_selected: None,
+            hp_enabled: true,
             replaygain: replaygain::Settings::default(),
             mini: false,
             mini_on_top: true,
@@ -148,6 +155,18 @@ pub struct App {
     show_settings: bool,
     show_eq: bool,
     eq: EqSettings,
+    hp_profiles: Vec<Correction>,
+    hp_selected: Option<(String, String)>,
+    hp_enabled: bool,
+    /// The correction last handed to the player (to re-apply only when it changes).
+    hp_applied: Option<Correction>,
+    hp_query: String,
+    /// AutoEq's headphone list once loaded; None until the first search.
+    hp_index: Option<Vec<crate::autoeq::Entry>>,
+    hp_busy: Option<String>,
+    hp_error: Option<String>,
+    hp_tx: Sender<HpMsg>,
+    hp_rx: Receiver<HpMsg>,
     /// The current track's lyrics shift (seconds earlier; negative = later).
     lyrics_shift: f64,
     /// Full-screen visualizer on, starting it at launch (--visualizer), last mouse movement.
@@ -277,6 +296,7 @@ impl App {
         });
         let (extras_tx, extras_rx) = channel();
         let (scan_tx, scan_rx) = channel();
+        let (hp_tx, hp_rx) = channel();
         let (wave_tx, wave_rx) = channel();
         let (disc_tx, disc_rx) = channel();
 
@@ -327,6 +347,16 @@ impl App {
             show_settings: opts.open_settings,
             show_eq: opts.open_eq,
             eq: saved.eq,
+            hp_profiles: saved.hp_profiles,
+            hp_selected: saved.hp_selected,
+            hp_enabled: saved.hp_enabled,
+            hp_applied: None,
+            hp_query: String::new(),
+            hp_index: None,
+            hp_busy: None,
+            hp_error: None,
+            hp_tx,
+            hp_rx,
             replaygain: saved.replaygain,
             mini: false,
             mini_on_top: saved.mini_on_top,
@@ -418,6 +448,7 @@ impl App {
             None => {}
         }
         app.player.set_eq(&app.eq);
+        app.apply_correction();
         app.presence.configure(app.discord, &app.discord_client_id);
 
         let saved_len = saved.playlist.len();
@@ -803,6 +834,170 @@ impl App {
         }
     }
 
+    fn selected_profile(&self) -> Option<&Correction> {
+        let (name, source) = self.hp_selected.as_ref()?;
+        self.hp_profiles.iter().find(|c| &c.name == name && &c.source == source)
+    }
+
+    /// The correction for the current output: the chosen profile unless it's tied to another
+    /// output; otherwise any profile tied to this one; otherwise none.
+    fn effective_correction(&self) -> Option<&Correction> {
+        if !self.hp_enabled {
+            return None;
+        }
+        let device = self.player.device_name();
+        let here = |c: &&Correction| c.device.is_none() || c.device.as_deref() == device;
+        self.selected_profile()
+            .filter(here)
+            .or_else(|| self.hp_profiles.iter().find(|c| c.device.is_some() && c.device.as_deref() == device))
+    }
+
+    /// Hands the right correction to the player when it changed.
+    fn apply_correction(&mut self) {
+        let wanted = self.effective_correction().cloned();
+        if wanted != self.hp_applied {
+            self.player.set_correction(wanted.as_ref());
+            self.hp_applied = wanted;
+        }
+    }
+
+    /// Adds (or replaces) a profile and makes it the chosen one.
+    fn add_profile(&mut self, c: Correction) {
+        self.hp_error = None;
+        self.hp_selected = Some((c.name.clone(), c.source.clone()));
+        match self.hp_profiles.iter_mut().find(|p| p.name == c.name && p.source == c.source) {
+            Some(existing) => {
+                let device = existing.device.clone();
+                *existing = Correction { device, ..c };
+            }
+            None => self.hp_profiles.push(c),
+        }
+        self.hp_enabled = true;
+        self.apply_correction();
+    }
+
+    fn import_profile(&mut self) {
+        let Some(file) = rfd::FileDialog::new().add_filter("Parametric EQ", &["txt"]).pick_file() else { return };
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        match eq::parse_parametric(&text) {
+            Ok((preamp_db, filters, _)) => {
+                let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                let name = stem.trim_end_matches(" ParametricEQ").to_string();
+                self.add_profile(Correction { name, source: "imported file".into(), preamp_db, filters, device: None });
+            }
+            Err(e) => self.hp_error = Some(format!("{}: {e}", file.file_name().unwrap_or_default().to_string_lossy())),
+        }
+    }
+
+    /// The "Headphone correction" part of the EQ window.
+    fn headphone_section(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Headphone correction").font(bold(16.0)).color(TEAL));
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.hp_enabled, "Correct my headphones")
+                .on_hover_text("Applies a measured correction profile (AutoEq) that flattens your headphone or IEM. Your EQ above still works on top.");
+            let label = match self.selected_profile() {
+                Some(c) => format!("{} ({})", c.name, c.source),
+                None => "Choose a profile…".into(),
+            };
+            let mut pick = None;
+            egui::ComboBox::from_id_salt("hp-profile").width(300.0).selected_text(label).show_ui(ui, |ui| {
+                for c in &self.hp_profiles {
+                    let key = (c.name.clone(), c.source.clone());
+                    let text = format!("{} ({}){}", c.name, c.source, c.device.as_ref().map(|d| format!(" · {d}")).unwrap_or_default());
+                    if ui.selectable_label(self.hp_selected.as_ref() == Some(&key), text).clicked() {
+                        pick = Some(key);
+                    }
+                }
+                if self.hp_profiles.is_empty() {
+                    ui.label(RichText::new("No profiles yet: search below").small().color(DIM));
+                }
+            });
+            if let Some(key) = pick {
+                self.hp_selected = Some(key);
+            }
+            if self.selected_profile().is_some() && ui.small_button("Remove").clicked() {
+                if let Some((name, source)) = self.hp_selected.take() {
+                    self.hp_profiles.retain(|c| !(c.name == name && c.source == source));
+                }
+            }
+        });
+
+        // tie the chosen profile to this output device
+        let device = self.player.device_name().map(str::to_string);
+        if let (Some(dev), Some((name, source))) = (device.clone(), self.hp_selected.clone()) {
+            if let Some(c) = self.hp_profiles.iter_mut().find(|c| c.name == name && c.source == source) {
+                let mut tied = c.device.as_deref() == Some(dev.as_str());
+                let shown = if self.screenshot.is_some() { "this output".to_string() } else { dev.clone() };
+                if ui.checkbox(&mut tied, format!("Only on {shown}"))
+                    .on_hover_text("Switch the correction off automatically when you play through another output (e.g. speakers).")
+                    .changed()
+                {
+                    c.device = tied.then_some(dev);
+                }
+            }
+        }
+        let status = match (self.hp_enabled, self.effective_correction(), self.selected_profile()) {
+            (false, ..) => "Off".to_string(),
+            (true, Some(c), _) => format!("Active: {} · {} filters · preamp {:+.1} dB", c.name, c.filters.len(), c.preamp_db),
+            (true, None, Some(c)) => format!("Not used on this output ({} is tied to {})", c.name, c.device.clone().unwrap_or_default()),
+            (true, None, None) => "No profile chosen".to_string(),
+        };
+        ui.label(RichText::new(status).small().color(DIM));
+
+        // find one in AutoEq
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.hp_query).hint_text("Find your headphones or IEMs (e.g. HD 560S)…").desired_width(330.0));
+            if (r.changed() || r.gained_focus()) && self.hp_index.is_none() && self.hp_busy.is_none() {
+                self.hp_busy = Some("Loading the AutoEq list…".into());
+                let (tx, ctx) = (self.hp_tx.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(HpMsg::Index(crate::autoeq::load_index()));
+                    ctx.request_repaint();
+                });
+            }
+            if ui.button("Import file…").on_hover_text("An AutoEq / Equalizer APO ParametricEQ.txt").clicked() {
+                self.import_profile();
+            }
+            ui.hyperlink_to("AutoEq", "https://autoeq.app");
+        });
+        if let Some(busy) = &self.hp_busy {
+            ui.label(RichText::new(busy).small().color(TEAL));
+        }
+        if let Some(err) = &self.hp_error {
+            ui.label(RichText::new(err).small().color(MAGENTA));
+        }
+        let mut download = None;
+        if let Some(index) = &self.hp_index {
+            let hits = crate::autoeq::search(index, &self.hp_query, 12);
+            if !self.hp_query.trim().is_empty() {
+                if hits.is_empty() {
+                    ui.label(RichText::new("No matches in AutoEq").small().color(DIM));
+                }
+                egui::ScrollArea::vertical().max_height(150.0).id_salt("hp-hits").show(ui, |ui| {
+                    for e in hits {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Use").clicked() {
+                                download = Some(e.clone());
+                            }
+                            ui.label(RichText::new(&e.name).color(YELLOW));
+                            ui.label(RichText::new(format!("by {}", e.source)).small().color(DIM));
+                        });
+                    }
+                });
+            }
+        }
+        if let Some(entry) = download {
+            self.hp_busy = Some(format!("Downloading {}…", entry.name));
+            let (tx, ctx) = (self.hp_tx.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(HpMsg::Profile(crate::autoeq::fetch_profile(&entry)));
+                ctx.request_repaint();
+            });
+        }
+        self.apply_correction();
+        ui.separator();
+    }
+
     /// ReplayGain to apply to a playlist entry, in dB.
     fn rg_gain(&self, idx: usize) -> f32 {
         let info = self.meta_of(idx).map(|m| m.replaygain).unwrap_or_default();
@@ -1105,6 +1300,19 @@ impl App {
         }
         if devices_changed {
             self.sync_output();
+            self.apply_correction(); // a profile may be tied to the new output
+        }
+        while let Ok(msg) = self.hp_rx.try_recv() {
+            self.hp_busy = None;
+            match msg {
+                HpMsg::Index(Ok(entries)) => {
+                    self.hp_index = Some(entries);
+                    self.hp_error = None;
+                }
+                HpMsg::Index(Err(e)) => self.hp_error = Some(format!("Couldn't load the AutoEq list: {e}")),
+                HpMsg::Profile(Ok(c)) => self.add_profile(c),
+                HpMsg::Profile(Err(e)) => self.hp_error = Some(format!("Couldn't download that profile: {e}")),
+            }
         }
         while let Ok(letter) = self.disc_rx.try_recv() {
             let on_disc = |p: &PathBuf| is_cd_track(p) && crate::cdda::drive_letter(p) == Some(letter);
@@ -1521,6 +1729,8 @@ impl App {
             .resizable(false)
             .default_width(560.0)
             .show(ctx, |ui| {
+                self.headphone_section(ui);
+                ui.label(RichText::new("Equalizer").font(bold(16.0)).color(TEAL));
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut eq.enabled, "Enabled");
                     egui::ComboBox::from_id_salt("eq-preset").selected_text(eq.preset.clone()).show_ui(ui, |ui| {
@@ -1541,7 +1751,7 @@ impl App {
                     }
                 });
                 ui.add_space(6.0);
-                eq_curve(ui, &eq, rate);
+                eq_curve(ui, &eq, self.hp_applied.as_ref(), rate);
                 ui.add_space(6.0);
 
                 // vertical sliders: preamp, then the ten bands
@@ -2683,6 +2893,9 @@ impl eframe::App for App {
             discord: self.discord,
             discord_client_id: self.discord_client_id.clone(),
             eq: self.eq.clone(),
+            hp_profiles: self.hp_profiles.clone(),
+            hp_selected: self.hp_selected.clone(),
+            hp_enabled: self.hp_enabled,
             replaygain: self.replaygain.clone(),
             mini: self.mini,
             mini_on_top: self.mini_on_top,
@@ -2776,6 +2989,12 @@ enum Sleep {
 pub enum SleepStart {
     Minutes(f64),
     EndOfTrack,
+}
+
+/// Results of AutoEq lookups running in the background.
+enum HpMsg {
+    Index(Result<Vec<crate::autoeq::Entry>, String>),
+    Profile(Result<Correction, String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2898,7 +3117,7 @@ fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
 }
 
 /// The EQ's combined frequency response, 20 Hz – 20 kHz, ±15 dB.
-fn eq_curve(ui: &mut Ui, eq: &EqSettings, rate: u32) {
+fn eq_curve(ui: &mut Ui, eq: &EqSettings, correction: Option<&Correction>, rate: u32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 110.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 2.0, Color32::BLACK);
@@ -2916,15 +3135,23 @@ fn eq_curve(ui: &mut Ui, eq: &EqSettings, rate: u32) {
         p.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.0f32, Color32::from_rgb(0x22, 0x1a, 0x3c)));
         p.text(Pos2::new(x, rect.bottom() - 2.0), Align2::CENTER_BOTTOM, label, pixel(11.0), DIM);
     }
-    let color = if eq.enabled { TEAL } else { DIM };
-    let points: Vec<Pos2> = (0..=160)
-        .map(|i| {
-            let f = lo * (hi / lo).powf(i as f32 / 160.0);
-            let db = if eq.enabled { eq::response_db(eq, f.min(rate as f32 * 0.49), rate) } else { 0.0 };
-            Pos2::new(x_of(f), y_of(db))
-        })
-        .collect();
-    p.add(egui::Shape::line(points, Stroke::new(2.0f32, color)));
+    let curve = |db_at: &dyn Fn(f32) -> f32| -> Vec<Pos2> {
+        (0..=160)
+            .map(|i| {
+                let f = lo * (hi / lo).powf(i as f32 / 160.0);
+                Pos2::new(x_of(f), y_of(db_at(f.min(rate as f32 * 0.49))))
+            })
+            .collect()
+    };
+    let graphic = |f: f32| if eq.enabled { eq::response_db(eq, f, rate) } else { 0.0 };
+    if let Some(c) = correction {
+        // the headphone correction alone (magenta), then everything together (teal)
+        p.add(egui::Shape::line(curve(&|f| eq::correction_db(c, f, rate, true)), Stroke::new(1.5f32, MAGENTA.gamma_multiply(0.8))));
+        p.add(egui::Shape::line(curve(&|f| eq::correction_db(c, f, rate, true) + graphic(f)), Stroke::new(2.0f32, TEAL)));
+    } else {
+        let color = if eq.enabled { TEAL } else { DIM };
+        p.add(egui::Shape::line(curve(&graphic), Stroke::new(2.0f32, color)));
+    }
     p.text(rect.left_top() + Vec2::new(4.0, 2.0), Align2::LEFT_TOP, "+15 dB", pixel(11.0), DIM);
     p.text(rect.left_bottom() + Vec2::new(4.0, -14.0), Align2::LEFT_BOTTOM, "-15 dB", pixel(11.0), DIM);
 }
