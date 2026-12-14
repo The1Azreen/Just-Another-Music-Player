@@ -62,6 +62,8 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
   on the next launch.
 - Spectrum analyser and oscilloscope driven by the audio actually playing.
 - JAMP always starts at 5% volume, so it never blasts at launch.
+- **Sleep timer**: the **Zz** button in the bottom bar stops playback after 15–120 minutes
+  (fading out over the last 10 seconds) or at the end of the current track.
 - Pick the output device (speakers, headphones, DAC) in Settings; switching keeps your place.
 - On Windows, keyboard media keys (play/pause, next, previous) and headset buttons control JAMP
   even when it's in the background, and the media card in Windows' volume / quick settings
@@ -215,7 +217,8 @@ On Windows, JAMP plays audio CDs directly from the drive. Windows shows a CD's t
 - CDs carry no track names, so JAMP identifies the disc by its MusicBrainz disc ID (a fingerprint
   of its track layout) and fetches the album, artist and track titles when online lookups are on.
   The names are cached per disc; lyrics and cover art then follow as for any other track.
-- The first play can take a moment while the drive spins up.
+- While the drive spins up, playback waits on silence without freezing the window, and the clock
+  and synced lyrics stay exact.
 
 ### Mini player
 
@@ -297,6 +300,8 @@ jamp [FILES/FOLDERS/PLAYLISTS...] [options]
   --settings                               open the settings window at start
   --eq                                     open the equalizer at start
   --mini                                   start as the mini player
+  --sleep <minutes|end>                    start a sleep timer (or stop after this track)
+  --size <width>x<height>                  window size, e.g. 1280x800
   --screenshot-dir <dir>                   screenshot every skin into <dir> and quit
 ```
 

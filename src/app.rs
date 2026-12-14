@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{Align2, Color32, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2};
@@ -18,6 +20,8 @@ use crate::theme::*;
 const BANDS: usize = 32;
 const ROW_H: f32 = 20.0;
 const STARTUP_VOLUME: f32 = 0.05;
+/// The sleep timer fades out over this many seconds before pausing.
+const SLEEP_FADE: f64 = 10.0;
 /// Step for the lyrics timing buttons, in seconds.
 const LYRICS_STEP: f64 = 0.25;
 const MINI_SIZE: Vec2 = Vec2::new(440.0, 160.0);
@@ -36,6 +40,8 @@ pub struct Options {
     pub open_settings: bool,
     pub open_eq: bool,
     pub mini: bool,
+    /// Start a sleep timer (--sleep).
+    pub sleep: Option<SleepStart>,
     /// Window size from --size; wins over the saved / first-run size.
     pub size: Option<[f32; 2]>,
 }
@@ -45,6 +51,8 @@ pub struct Options {
 struct Saved {
     playlist: Vec<PathBuf>,
     current: Option<usize>,
+    /// The track that was playing, by path (the index alone breaks if earlier files vanish).
+    current_path: Option<PathBuf>,
     skin: Skin,
     volume: f32,
     shuffle: bool,
@@ -71,6 +79,7 @@ impl Default for Saved {
         Saved {
             playlist: Vec::new(),
             current: None,
+            current_path: None,
             skin: Skin::Modern,
             volume: STARTUP_VOLUME,
             shuffle: false,
@@ -152,6 +161,8 @@ pub struct App {
     egui_ctx: egui::Context,
     scan_tx: Sender<Scan>,
     scan_rx: Receiver<Scan>,
+    /// Bumped by Clear: older folder scans stop, and anything they still send is ignored.
+    scan_gen: Arc<AtomicU64>,
     /// Playback devices and the system default, as last reported by the device watcher.
     output_devices: Vec<String>,
     default_device: Option<String>,
@@ -168,6 +179,9 @@ pub struct App {
     /// Start playing the first track the next scan batch delivers.
     autoplay_pending: bool,
     history: Vec<usize>,
+    sleep: Sleep,
+    /// Volume before the sleep fade started, restored once it pauses.
+    sleep_fade_base: Option<f32>,
     /// "Play next" / "Add to queue": these play before the normal order, front first.
     queue: Vec<usize>,
     /// Column the playlist was last sorted by, and whether ascending.
@@ -308,6 +322,7 @@ impl App {
             egui_ctx: cc.egui_ctx.clone(),
             scan_tx,
             scan_rx,
+            scan_gen: Arc::new(AtomicU64::new(0)),
             discs_looked_up: Default::default(),
             disc_tx,
             disc_rx,
@@ -315,6 +330,8 @@ impl App {
             scan_found: 0,
             autoplay_pending: false,
             history: Vec::new(),
+            sleep: Sleep::Off,
+            sleep_fade_base: None,
             queue: Vec::new(),
             sort: None,
             drag_row: None,
@@ -351,16 +368,27 @@ impl App {
             app.persist = false;
         }
         set_glow(app.glow);
+        match opts.sleep {
+            Some(SleepStart::Minutes(m)) => app.sleep = Sleep::At(m * 60.0),
+            Some(SleepStart::EndOfTrack) => app.sleep = Sleep::EndOfTrack,
+            None => {}
+        }
         app.player.set_eq(&app.eq);
         app.presence.configure(app.discord, &app.discord_client_id);
 
+        let saved_len = saved.playlist.len();
         let restored: Vec<PathBuf> = saved.playlist.into_iter().filter(|p| p.exists()).collect();
+        let nothing_missing = restored.len() == saved_len;
         let had_restored = !restored.is_empty();
         app.add_paths(restored, false, &cc.egui_ctx);
         if !opts.files.is_empty() {
             app.add_paths(opts.files, true, &cc.egui_ctx);
         } else if had_restored {
-            if let Some(i) = saved.current.filter(|i| *i < app.playlist.len()) {
+            // Find the track by path; older settings only have the index, which is only
+            // trustworthy if no earlier file went missing.
+            let by_path = saved.current_path.as_ref().and_then(|p| app.playlist.iter().position(|x| x == p));
+            let by_index = saved.current.filter(|i| saved.current_path.is_none() && nothing_missing && *i < app.playlist.len());
+            if let Some(i) = by_path.or(by_index) {
                 app.load_index(i, true, &cc.egui_ctx);
             }
         }
@@ -405,13 +433,15 @@ impl App {
             self.scanning += 1;
             let tx = self.scan_tx.clone();
             let ctx = ctx.clone();
+            let live = self.scan_gen.clone();
+            let gen = live.load(Ordering::Relaxed);
             std::thread::spawn(move || {
-                let mut batch = Batcher { buf: Vec::new(), tx: &tx, ctx: &ctx };
+                let mut batch = Batcher { buf: Vec::new(), tx: &tx, ctx: &ctx, gen, live: &live };
                 for p in to_scan {
                     collect(&p, &mut batch);
                 }
                 batch.flush();
-                let _ = tx.send(Scan::Done);
+                let _ = tx.send(Scan::Done(gen));
                 ctx.request_repaint();
             });
         }
@@ -486,6 +516,11 @@ impl App {
         self.shuffle_forward.clear();
         self.shuffle_fresh = true;
         self.queue.clear();
+        // Stop folder scans still running, or the playlist would refill (and maybe start playing).
+        self.scan_gen.fetch_add(1, Ordering::Relaxed);
+        self.scanning = 0;
+        self.scan_found = 0;
+        self.autoplay_pending = false;
         self.filter_dirty = true;
         self.replan();
     }
@@ -669,6 +704,34 @@ impl App {
         }
     }
 
+    /// Sets the sleep timer. Cancelling during the fade puts the volume back.
+    fn set_sleep(&mut self, sleep: Sleep) {
+        if let Some(v) = self.sleep_fade_base.take() {
+            self.player.set_volume(v);
+        }
+        self.sleep = sleep;
+        self.replan(); // "end of this track" must not roll gaplessly into the next song
+    }
+
+    /// Fades out over the last SLEEP_FADE seconds, then pauses and restores the volume.
+    fn tick_sleep(&mut self) {
+        let Sleep::At(deadline) = self.sleep else { return };
+        let left = deadline - self.time();
+        if left <= 0.0 {
+            if self.player.is_playing() {
+                self.player.set_paused(true);
+            }
+            if let Some(v) = self.sleep_fade_base.take() {
+                self.player.set_volume(v);
+            }
+            self.sleep = Sleep::Off;
+            self.set_status("Sleep timer: playback paused");
+        } else if left <= SLEEP_FADE && self.player.is_playing() {
+            let base = *self.sleep_fade_base.get_or_insert(self.player.volume());
+            self.player.set_volume(base * (left / SLEEP_FADE) as f32);
+        }
+    }
+
     /// ReplayGain to apply to a playlist entry, in dB.
     fn rg_gain(&self, idx: usize) -> f32 {
         let info = self.meta_of(idx).map(|m| m.replaygain).unwrap_or_default();
@@ -764,8 +827,8 @@ impl App {
 
     /// Shortly before the end, queues the next track behind this one for a gapless hand-over.
     fn maybe_preload(&mut self) {
-        if !self.player.is_loaded() || self.player.has_preload() {
-            return;
+        if !self.player.is_loaded() || self.player.has_preload() || self.sleep == Sleep::EndOfTrack {
+            return; // (stopping after this track: don't queue the next one)
         }
         let generation = self.player.generation();
         if self.preload_gen == Some(generation) {
@@ -943,7 +1006,8 @@ impl App {
         }
         while let Ok(msg) = self.scan_rx.try_recv() {
             match msg {
-                Scan::Batch(files) => {
+                Scan::Batch(gen, _) | Scan::Done(gen) if gen != self.scan_gen.load(Ordering::Relaxed) => {} // cancelled
+                Scan::Batch(_, files) => {
                     let start = self.playlist.len();
                     self.scan_found += files.len();
                     self.append(files);
@@ -954,7 +1018,7 @@ impl App {
                         }
                     }
                 }
-                Scan::Done => {
+                Scan::Done(_) => {
                     self.scanning = self.scanning.saturating_sub(1);
                     if self.scanning == 0 {
                         self.scan_found = 0;
@@ -979,8 +1043,15 @@ impl App {
         }
         self.maybe_preload();
         if self.player.track_finished() {
-            self.advance(false, ctx);
+            if self.sleep == Sleep::EndOfTrack {
+                self.player.stop();
+                self.sleep = Sleep::Off;
+                self.set_status("Sleep timer: stopped at the end of the track");
+            } else {
+                self.advance(false, ctx);
+            }
         }
+        self.tick_sleep();
         if let Some(e) = self.player.last_error.take() {
             self.set_status(e);
         }
@@ -1799,6 +1870,7 @@ impl App {
 
     fn taskbar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let mut acts = Vec::new();
+        let mut sleep_choice = None;
         let np = self.now_playing();
         ui.horizontal_centered(|ui| {
             let s = Vec2::new(30.0, 26.0);
@@ -1814,6 +1886,31 @@ impl App {
             if skins::icon_button(ui, s, rep, np.repeat != Repeat::Off).on_hover_text(format!("Repeat: {:?}", np.repeat)).clicked() {
                 acts.push(Action::Repeat);
             }
+            // sleep timer
+            let (label, lit) = match self.sleep {
+                Sleep::Off => ("Zz".to_string(), false),
+                Sleep::At(d) => (format!("Zz {}", fmt_time((d - np.time).max(0.0))), true),
+                Sleep::EndOfTrack => ("Zz end".to_string(), true),
+            };
+            ui.menu_button(RichText::new(label).color(if lit { MAGENTA } else { YELLOW }), |ui| {
+                ui.label(RichText::new("Sleep timer").small().color(DIM));
+                for minutes in [15.0, 30.0, 45.0, 60.0, 90.0, 120.0] {
+                    if ui.button(format!("{minutes} minutes")).clicked() {
+                        sleep_choice = Some(Sleep::At(np.time + minutes * 60.0));
+                        ui.close_menu();
+                    }
+                }
+                if ui.button("End of this track").clicked() {
+                    sleep_choice = Some(Sleep::EndOfTrack);
+                    ui.close_menu();
+                }
+                if lit && ui.button("Turn off").clicked() {
+                    sleep_choice = Some(Sleep::Off);
+                    ui.close_menu();
+                }
+            })
+            .response
+            .on_hover_text("Sleep timer");
             vline(ui);
 
             let time = format!("{} / {}", fmt_time(np.pos), fmt_time(np.dur));
@@ -1849,6 +1946,9 @@ impl App {
                 });
             });
         });
+        if let Some(s) = sleep_choice {
+            self.set_sleep(s);
+        }
         // vol/seek use the live value while dragging; re-apply volume continuously
         for a in acts {
             self.act(a, ctx);
@@ -1956,6 +2056,9 @@ impl App {
         let mut queue_edit: Option<QueueEdit> = None;
         let dragging = self.drag_row.is_some();
         let pointer = ui.input(|i| i.pointer.interact_pos());
+        if dragging {
+            self.drop_slot = None; // set again below only while the pointer is over a row
+        }
         sa.show_rows(ui, ROW_H, rows.len(), |ui, range| {
             for vis in range {
                 let idx = rows[vis];
@@ -1966,7 +2069,7 @@ impl App {
                 }
                 // While dragging, the gap under the pointer is where the row will land.
                 if dragging {
-                    if let Some(pos) = pointer.filter(|p| p.y >= rect.top() && p.y < rect.bottom()) {
+                    if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
                         let slot = if pos.y < rect.center().y { vis } else { vis + 1 };
                         self.drop_slot = Some(slot);
                     }
@@ -2070,7 +2173,7 @@ impl App {
                 });
             }
         });
-        // Drop: released the dragged row somewhere in the list.
+        // Drop: released the dragged row over the list (anywhere else cancels the move).
         if let Some(from) = self.drag_row {
             if !ui.input(|i| i.pointer.primary_down()) {
                 if let Some(slot) = self.drop_slot.take() {
@@ -2290,6 +2393,7 @@ impl eframe::App for App {
         let saved = Saved {
             playlist: self.playlist.clone(),
             current: self.current,
+            current_path: self.current.and_then(|i| self.playlist.get(i)).cloned(),
             skin: self.skin,
             volume: self.player.volume(),
             shuffle: self.shuffle,
@@ -2311,9 +2415,10 @@ impl eframe::App for App {
     }
 }
 
+/// Messages from folder scans, tagged with the scan generation they belong to.
 enum Scan {
-    Batch(Vec<PathBuf>),
-    Done,
+    Batch(u64, Vec<PathBuf>),
+    Done(u64),
 }
 
 /// Collects scanned files and hands them to the UI in batches, so tracks show up while a big
@@ -2322,9 +2427,16 @@ struct Batcher<'a> {
     buf: Vec<PathBuf>,
     tx: &'a Sender<Scan>,
     ctx: &'a egui::Context,
+    gen: u64,
+    live: &'a AtomicU64,
 }
 
 impl Batcher<'_> {
+    /// The playlist was cleared since this scan started: stop walking the disk.
+    fn cancelled(&self) -> bool {
+        self.live.load(Ordering::Relaxed) != self.gen
+    }
+
     fn push(&mut self, path: PathBuf) {
         self.buf.push(path);
         if self.buf.len() >= 256 {
@@ -2334,7 +2446,7 @@ impl Batcher<'_> {
 
     fn flush(&mut self) {
         if !self.buf.is_empty() {
-            let _ = self.tx.send(Scan::Batch(std::mem::take(&mut self.buf)));
+            let _ = self.tx.send(Scan::Batch(self.gen, std::mem::take(&mut self.buf)));
             self.ctx.request_repaint();
         }
     }
@@ -2360,6 +2472,21 @@ fn window_hwnd(frame: &eframe::Frame) -> Option<isize> {
         RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
         _ => None,
     }
+}
+
+/// Sleep timer state. `At` holds the app time (seconds) to pause at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sleep {
+    Off,
+    At(f64),
+    EndOfTrack,
+}
+
+/// --sleep on the command line.
+#[derive(Clone, Copy, Debug)]
+pub enum SleepStart {
+    Minutes(f64),
+    EndOfTrack,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2447,6 +2574,9 @@ fn is_cd_track(p: &Path) -> bool {
 
 /// Expands folders (recursively, sorted) and .m3u playlists into audio files.
 fn collect(p: &Path, out: &mut Batcher) {
+    if out.cancelled() {
+        return;
+    }
     if p.is_dir() {
         let Ok(rd) = std::fs::read_dir(p) else { return };
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();

@@ -5,8 +5,7 @@
 //! Disc names come from MusicBrainz via the disc ID, a hash of the CD's track layout.
 
 use std::path::Path;
-use std::sync::mpsc::{sync_channel, Receiver};
-use std::time::Duration;
+use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 
 use serde_json::Value;
 
@@ -231,11 +230,31 @@ pub trait SectorSource: Send + 'static {
 /// Feeds playback from a background thread that reads ahead of it.
 pub struct CdBackend {
     rx: Receiver<Vec<f32>>,
+    padding: bool,
 }
 
+/// Filler handed out while the drive catches up: 256 stereo frames (~6 ms).
+const FILLER_SAMPLES: usize = 512;
+
 impl crate::audio::Backend for CdBackend {
+    /// Never waits on the drive (this runs on the audio thread): while it spins up or falls
+    /// behind, playback gets a few milliseconds of silence that doesn't count as played.
     fn next_chunk(&mut self) -> Option<Vec<f32>> {
-        self.rx.recv().ok()
+        match self.rx.try_recv() {
+            Ok(chunk) => {
+                self.padding = false;
+                Some(chunk)
+            }
+            Err(TryRecvError::Empty) => {
+                self.padding = true;
+                Some(vec![0.0; FILLER_SAMPLES])
+            }
+            Err(TryRecvError::Disconnected) => None,
+        }
+    }
+
+    fn is_padding(&self) -> bool {
+        self.padding
     }
 }
 
@@ -258,7 +277,7 @@ pub fn start_reader(mut src: impl SectorSource, start: u32, end: u32) -> CdBacke
             lba += count;
         }
     });
-    CdBackend { rx }
+    CdBackend { rx, padding: false }
 }
 
 /// Opens a `.cda` track for playback from `start` seconds. Returns the backend, its first chunk
@@ -271,10 +290,10 @@ pub fn open(path: &Path, start: f64) -> Result<(CdBackend, Vec<f32>, f64), Strin
     let toc = drive.read_toc()?;
     let (first, end) = toc.track_range(track).ok_or("that track isn't on the disc in the drive")?;
     let skip = ((start.max(0.0) * SECTORS_PER_SECOND as f64) as u32).min(end - first - 1);
+    // Returns at once: the drive may take seconds to spin up, and the reader thread deals with
+    // that while playback waits on filler silence (never the window).
     let backend = start_reader(drive, first + skip, end);
-    // The first read spins the drive up, which can take a few seconds.
-    let first_chunk = backend.rx.recv_timeout(Duration::from_secs(15)).map_err(|_| "the CD drive didn't respond")?;
-    Ok((backend, first_chunk, skip as f64 / SECTORS_PER_SECOND as f64))
+    Ok((backend, Vec::new(), skip as f64 / SECTORS_PER_SECOND as f64))
 }
 
 /// Track metadata for a `.cda` file: duration from the disc, names from the disc cache.
@@ -506,11 +525,36 @@ mod tests {
     }
 
     fn drain(mut b: CdBackend) -> Vec<f32> {
+        use crate::audio::Backend;
         let mut out = Vec::new();
-        while let Some(c) = crate::audio::Backend::next_chunk(&mut b) {
-            out.extend(c);
+        while let Some(c) = b.next_chunk() {
+            if !b.is_padding() {
+                out.extend(c);
+            }
         }
         out
+    }
+
+    struct SlowDisc;
+
+    impl SectorSource for SlowDisc {
+        fn read(&mut self, lba: u32, count: u32, out: &mut [u8]) -> std::io::Result<()> {
+            std::thread::sleep(std::time::Duration::from_millis(300)); // a drive spinning up
+            FakeDisc { fail_at: None }.read(lba, count, out)
+        }
+    }
+
+    #[test]
+    fn a_slow_drive_never_blocks_and_filler_is_marked() {
+        use crate::audio::Backend;
+        let mut b = start_reader(SlowDisc, 0, 20);
+        let t = std::time::Instant::now();
+        let first = b.next_chunk().unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_millis(50), "next_chunk waited on the drive");
+        assert!(b.is_padding() && first.iter().all(|s| *s == 0.0), "filler while the drive spins up");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let real = b.next_chunk().unwrap();
+        assert!(!b.is_padding() && real.len() == 20 * SECTOR_BYTES / 2, "then the real audio");
     }
 
     #[test]

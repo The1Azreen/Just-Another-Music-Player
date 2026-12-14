@@ -45,6 +45,7 @@ jamp [FILES/FOLDERS/PLAYLISTS...] [options]
   --eq                                     open the equalizer at start
   --mini                                   start as the mini player
   --size <width>x<height>                  window size, e.g. 1280x800
+  --sleep <minutes|end>                    start a sleep timer (or stop after this track)
   --screenshot-dir <dir>                   screenshot every skin into <dir> and quit
   -h, --help                               this text";
 
@@ -60,6 +61,13 @@ fn main() -> eframe::Result {
             "--settings" => opts.open_settings = true,
             "--eq" => opts.open_eq = true,
             "--mini" => opts.mini = true,
+            "--sleep" => {
+                opts.sleep = match args.next().as_deref() {
+                    Some("end") => Some(app::SleepStart::EndOfTrack),
+                    Some(m) => m.parse().ok().filter(|m: &f64| *m > 0.0).map(app::SleepStart::Minutes),
+                    None => None,
+                }
+            }
             "--screenshot-dir" => opts.screenshot_dir = args.next().map(PathBuf::from),
             "--size" => {
                 if let Some((w, h)) = args.next().as_deref().and_then(|s| s.split_once('x')) {

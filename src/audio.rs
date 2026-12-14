@@ -93,6 +93,12 @@ pub fn ffprobe_duration(path: &Path) -> Option<f64> {
 
 pub(crate) trait Backend: Send {
     fn next_chunk(&mut self) -> Option<Vec<f32>>;
+
+    /// True when the last chunk was filler silence while the source catches up (a CD drive
+    /// spinning up). Filler isn't counted as played, so the position and lyrics stay exact.
+    fn is_padding(&self) -> bool {
+        false
+    }
 }
 
 struct SymphoniaBackend {
@@ -370,6 +376,8 @@ struct StreamSource {
     state: Arc<TrackState>,
     cancel: Arc<AtomicBool>,
     eq: EqProcessor,
+    /// The current chunk is filler silence (see `Backend::is_padding`).
+    padding: bool,
     tap: Arc<Mutex<VecDeque<f32>>>,
     tap_pending: Vec<f32>,
     frame_acc: f32,
@@ -387,6 +395,7 @@ impl Iterator for StreamSource {
         while self.idx >= self.buf.len() {
             match self.backend.next_chunk() {
                 Some(mut chunk) => {
+                    self.padding = self.backend.is_padding();
                     apply_gain(&mut chunk, &self.state);
                     self.eq.process(&mut chunk);
                     self.buf = chunk;
@@ -400,6 +409,9 @@ impl Iterator for StreamSource {
         }
         let s = self.buf[self.idx];
         self.idx += 1;
+        if self.padding {
+            return Some(s); // filler: not part of the track, so not counted
+        }
 
         self.frame_acc += s;
         self.frame_pos += 1;
@@ -604,6 +616,7 @@ impl Player {
             state,
             cancel,
             eq,
+            padding: false,
             tap: self.tap.clone(),
             tap_pending: Vec::with_capacity(256),
             frame_acc: 0.0,
@@ -937,3 +950,47 @@ mod gain_tests {
     }
 }
 
+
+#[cfg(test)]
+mod cd_clock_tests {
+    use super::*;
+    use crate::cdda::{start_reader, SectorSource};
+
+    /// A drive that takes 300 ms to answer its first read, then returns full-scale audio.
+    struct SpinningUp(bool);
+
+    impl SectorSource for SpinningUp {
+        fn read(&mut self, _lba: u32, _count: u32, out: &mut [u8]) -> std::io::Result<()> {
+            if !self.0 {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                self.0 = true;
+            }
+            for pair in out.chunks_exact_mut(2) {
+                pair.copy_from_slice(&i16::MAX.to_le_bytes());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn spin_up_silence_does_not_move_the_clock() {
+        let player = Player::new(None);
+        let state = TrackState::new(44_100, 0.0);
+        let backend = Box::new(start_reader(SpinningUp(false), 0, 40));
+        let mut src = player.source(backend, Vec::new(), 2, 44_100, state.clone(), Arc::new(AtomicBool::new(false)));
+        // Pull audio while the drive is still spinning up: silence, and no time passes.
+        let early: Vec<f32> = (&mut src).take(20_000).collect();
+        assert!(early.iter().all(|s| *s == 0.0));
+        assert_eq!(state.frames_played.load(Ordering::Relaxed), 0, "filler must not count as played");
+        // Once the drive answers, real audio flows and the clock runs.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut heard = 0;
+        for s in (&mut src).take(200_000) {
+            if s != 0.0 {
+                heard += 1;
+            }
+        }
+        assert!(heard > 0, "real audio after the spin-up");
+        assert!(state.frames_played.load(Ordering::Relaxed) > 0);
+    }
+}
