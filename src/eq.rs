@@ -1,6 +1,8 @@
 //! Equalization, run on the audio thread over each decoded chunk:
 //! - headphone correction: an AutoEq / Equalizer APO parametric profile (peaks and shelves)
 //!   that flattens a particular headphone or IEM, applied first;
+//! - crossfeed (headphones only), which blends a little of each channel into the other so
+//!   hard-panned stereo sounds less "inside your head";
 //! - the 10-band graphic EQ for taste, on top.
 //!
 //! Filters are RBJ Audio EQ Cookbook biquads. With neither in use the audio passes through
@@ -86,62 +88,6 @@ pub struct Correction {
     pub filters: Vec<Filter>,
     /// Only used on this output device; None = on every output.
     pub device: Option<String>,
-}
-
-/// Reads the AutoEq / Equalizer APO parametric format:
-/// `Preamp: -6.6 dB` and `Filter 1: ON PK Fc 105 Hz Gain 9.0 dB Q 0.70` lines.
-/// Returns the preamp, the filters, and how many lines were skipped as unsupported.
-pub fn parse_parametric(text: &str) -> Result<(f32, Vec<Filter>, usize), String> {
-    let mut preamp = 0.0;
-    let mut filters = Vec::new();
-    let mut skipped = 0;
-    let mut saw_preamp = false;
-    for line in text.lines().map(str::trim) {
-        let lower = line.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("preamp:") {
-            preamp = number(rest.split_whitespace().next()).ok_or("couldn't read the preamp")?;
-            saw_preamp = true;
-            continue;
-        }
-        if !lower.starts_with("filter") {
-            continue;
-        }
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let Some(on) = words.iter().position(|w| w.eq_ignore_ascii_case("on") || w.eq_ignore_ascii_case("off")) else {
-            continue;
-        };
-        if words[on].eq_ignore_ascii_case("off") {
-            continue;
-        }
-        let kind = match words.get(on + 1).map(|w| w.to_ascii_uppercase()).as_deref() {
-            Some("PK" | "PEQ" | "MODAL") => FilterKind::Peak,
-            Some("LS" | "LSC" | "LSQ") => FilterKind::LowShelf,
-            Some("HS" | "HSC" | "HSQ") => FilterKind::HighShelf,
-            _ => {
-                skipped += 1; // low/high-pass, notch, all-pass... not used by correction profiles
-                continue;
-            }
-        };
-        let after = |key: &str| words.iter().position(|w| w.eq_ignore_ascii_case(key)).and_then(|i| number(words.get(i + 1).copied()));
-        let (Some(freq), Some(gain_db)) = (after("Fc"), after("Gain")) else {
-            skipped += 1;
-            continue;
-        };
-        let q = after("Q").unwrap_or(std::f32::consts::FRAC_1_SQRT_2);
-        if freq <= 0.0 || q <= 0.0 {
-            skipped += 1;
-            continue;
-        }
-        filters.push(Filter { kind, freq, gain_db, q });
-    }
-    if filters.is_empty() && !saw_preamp {
-        return Err("no parametric EQ filters found (expected lines like \"Filter 1: ON PK Fc 100 Hz Gain -3 dB Q 1.0\")".into());
-    }
-    Ok((preamp, filters, skipped))
-}
-
-fn number(s: Option<&str>) -> Option<f32> {
-    s?.trim().trim_end_matches(',').parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -240,24 +186,262 @@ pub fn correction_db(c: &Correction, freq: f32, rate: u32, with_preamp: bool) ->
     (pre + chain_db(&coefs, freq, rate)) as f32
 }
 
+/// Rate the fitted filters are designed against (they're stored rate-independently); the
+/// most common one for music.
+const FIT_RATE: u32 = 44_100;
+/// Fitted error is judged up to here: above it a GraphicEQ is usually just a roll-off, and
+/// peaking filters this close to Nyquist can't follow it anyway.
+const FIT_CHECK_MAX: f64 = 16_000.0;
+
+/// Turns a target curve (frequency Hz, gain dB), e.g. a GraphicEQ, into a preamp plus peaking
+/// filters on a 1/6-octave grid, fitted by least squares. Returns (preamp, filters, worst error
+/// in dB between 20 Hz and 16 kHz).
+pub fn fit_curve(points: &[(f32, f32)]) -> Option<(f32, Vec<Filter>, f32)> {
+    let mut pts: Vec<(f64, f64)> =
+        points.iter().filter(|(f, g)| *f > 0.0 && f.is_finite() && g.is_finite()).map(|(f, g)| ((*f as f64).ln(), *g as f64)).collect();
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    pts.dedup_by(|a, b| a.0 == b.0);
+    if pts.len() < 2 {
+        return None;
+    }
+    // straight lines between points on a log-frequency axis, held flat past either end
+    let target = |f: f64| -> f64 {
+        let x = f.ln();
+        let i = pts.partition_point(|p| p.0 < x);
+        if i == 0 {
+            return pts[0].1;
+        }
+        if i == pts.len() {
+            return pts[i - 1].1;
+        }
+        let (a, b) = (pts[i - 1], pts[i]);
+        a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0)
+    };
+    // Bands every 1/6 octave, each 1/3 octave wide so neighbours blend without ripple; the
+    // lowest sit below 20 Hz so the bottom of the range is shaped as well as the middle.
+    let centers: Vec<f64> = (0..).map(|k| 12.6 * 2f64.powf(k as f64 / 6.0)).take_while(|f| *f < 19_500.0).collect();
+    let q = 1.0 / (2f64.powf(1.0 / 6.0) - 2f64.powf(-1.0 / 6.0));
+    let grid: Vec<f64> = (0..).map(|i| 10.0 * 2f64.powf(i as f64 / 48.0)).take_while(|f| *f <= 20_000.0).collect();
+    let wanted: Vec<f64> = grid.iter().map(|f| target(*f)).collect();
+    // The top octave barely counts: there a GraphicEQ is mostly a roll-off the filters can't
+    // follow, and chasing it would bend everything else.
+    let weight: Vec<f64> = grid.iter().map(|f| if *f < 20.0 { 0.1 } else if *f <= FIT_CHECK_MAX { 1.0 } else { 0.02 }).collect();
+    let n = centers.len() + 1; // unknowns: the preamp, then one gain per band
+    let mut x = vec![0.0f64; n];
+    x[0] = target(1000.0);
+    let band_db = |c: f64, g: f64| -> Vec<f64> {
+        let coef = [peaking(c, g, q, FIT_RATE as f64)];
+        grid.iter().map(|f| chain_db(&coef, *f as f32, FIT_RATE)).collect()
+    };
+    let response = |x: &[f64]| -> Vec<f64> {
+        let coefs: Vec<Coef> = centers.iter().zip(&x[1..]).filter(|(_, g)| **g != 0.0).map(|(c, g)| peaking(*c, *g, q, FIT_RATE as f64)).collect();
+        grid.iter().map(|f| x[0] + chain_db(&coefs, *f as f32, FIT_RATE)).collect()
+    };
+    // Gauss-Newton: linearise each band around its current gain, solve least squares for the
+    // step, repeat. A small penalty on the band gains (not the preamp) keeps neighbours from
+    // fighting each other with huge opposite gains.
+    const RIDGE: f64 = 0.02;
+    for _ in 0..12 {
+        let now = response(&x);
+        let resid: Vec<f64> = wanted.iter().zip(&now).map(|(w, r)| w - r).collect();
+        let jac: Vec<Vec<f64>> = std::iter::once(vec![1.0; grid.len()])
+            .chain(centers.iter().zip(&x[1..]).map(|(c, g)| {
+                let (hi, lo) = (band_db(*c, g + 0.25), band_db(*c, g - 0.25));
+                hi.iter().zip(&lo).map(|(h, l)| (h - l) / 0.5).collect()
+            }))
+            .collect();
+        let mut ata = vec![vec![0.0f64; n]; n];
+        for r in 0..n {
+            for c in r..n {
+                let v: f64 = jac[r].iter().zip(&jac[c]).zip(&weight).map(|((a, b), w)| a * b * w).sum();
+                ata[r][c] = v;
+                ata[c][r] = v;
+            }
+            if r > 0 {
+                ata[r][r] += RIDGE;
+            }
+        }
+        let atb: Vec<f64> = (0..n)
+            .map(|k| jac[k].iter().zip(&resid).zip(&weight).map(|((j, e), w)| j * e * w).sum::<f64>() - if k > 0 { RIDGE * x[k] } else { 0.0 })
+            .collect();
+        let step = solve(ata, atb)?;
+        let moved = step.iter().fold(0.0f64, |m, d| m.max(d.abs()));
+        for (v, d) in x.iter_mut().zip(step) {
+            *v += d;
+        }
+        for g in &mut x[1..] {
+            *g = g.clamp(-24.0, 24.0);
+        }
+        if moved < 0.001 {
+            break;
+        }
+    }
+    let now = response(&x);
+    let worst = grid
+        .iter()
+        .zip(wanted.iter().zip(&now))
+        .filter(|(f, _)| (20.0..=FIT_CHECK_MAX).contains(*f))
+        .map(|(_, (w, r))| (w - r).abs())
+        .fold(0.0, f64::max);
+    let filters = centers
+        .iter()
+        .zip(&x[1..])
+        .filter(|(_, g)| g.abs() >= 0.05)
+        .map(|(f, g)| Filter { kind: FilterKind::Peak, freq: *f as f32, gain_db: *g as f32, q: q as f32 })
+        .collect();
+    Some((x[0] as f32, filters, worst as f32))
+}
+
+/// Solves a small dense linear system (Gaussian elimination with partial pivoting).
+fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len();
+    for col in 0..n {
+        let pivot = (col..n).max_by(|i, j| a[*i][col].abs().total_cmp(&a[*j][col].abs()))?;
+        if a[pivot][col].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+        for row in col + 1..n {
+            let f = a[row][col] / a[col][col];
+            if f == 0.0 {
+                continue;
+            }
+            let (top, bottom) = a.split_at_mut(row);
+            for (x, p) in bottom[0][col..].iter_mut().zip(&top[col][col..]) {
+                *x -= f * p;
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for row in (0..n).rev() {
+        let s: f64 = (row + 1..n).map(|k| a[row][k] * x[k]).sum();
+        x[row] = (b[row] - s) / a[row][row];
+    }
+    Some(x)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Crossfeed
+
+/// Crossfeed strength: Bauer stereophonic-to-binaural (bs2b) presets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Crossfeed {
+    #[default]
+    Off,
+    /// bs2b default: 700 Hz, 4.5 dB.
+    Light,
+    /// Chu Moy: 700 Hz, 6 dB.
+    Medium,
+    /// Jan Meier: 650 Hz, 9.5 dB.
+    Strong,
+}
+
+impl Crossfeed {
+    pub const ALL: [Crossfeed; 4] = [Crossfeed::Off, Crossfeed::Light, Crossfeed::Medium, Crossfeed::Strong];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Crossfeed::Off => "Off",
+            Crossfeed::Light => "Light",
+            Crossfeed::Medium => "Medium",
+            Crossfeed::Strong => "Strong",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Crossfeed::Off => "Channels stay fully separate.",
+            Crossfeed::Light => "Subtle: 700 Hz, 4.5 dB (bs2b default).",
+            Crossfeed::Medium => "Like a Chu Moy amp: 700 Hz, 6 dB.",
+            Crossfeed::Strong => "Like a Jan Meier amp: 650 Hz, 9.5 dB.",
+        }
+    }
+
+    /// (cut-off Hz, feed level dB)
+    fn params(self) -> Option<(f64, f64)> {
+        match self {
+            Crossfeed::Off => None,
+            Crossfeed::Light => Some((700.0, 4.5)),
+            Crossfeed::Medium => Some((700.0, 6.0)),
+            Crossfeed::Strong => Some((650.0, 9.5)),
+        }
+    }
+}
+
+/// bs2b's filters: each ear hears its own channel through a gentle high-boost, plus the other
+/// channel low-passed and `feed` dB quieter, the way speakers reach both ears.
+#[derive(Clone, Debug)]
+struct Bs2b {
+    a0_lo: f64,
+    b1_lo: f64,
+    a0_hi: f64,
+    a1_hi: f64,
+    b1_hi: f64,
+    gain: f64,
+    lo: [f64; 2],
+    hi: [f64; 2],
+    asis: [f64; 2],
+}
+
+impl Bs2b {
+    fn new(cutoff: f64, feed_db: f64, rate: u32) -> Bs2b {
+        let gb_lo = feed_db * -5.0 / 6.0 - 3.0;
+        let gb_hi = feed_db / 6.0 - 3.0;
+        let g_lo = 10f64.powf(gb_lo / 20.0);
+        let g_hi = 1.0 - 10f64.powf(gb_hi / 20.0);
+        let fc_hi = cutoff * 2f64.powf((gb_lo - 20.0 * g_hi.log10()) / 12.0);
+        let x_lo = (-2.0 * std::f64::consts::PI * cutoff / rate as f64).exp();
+        let x_hi = (-2.0 * std::f64::consts::PI * fc_hi / rate as f64).exp();
+        Bs2b {
+            a0_lo: g_lo * (1.0 - x_lo),
+            b1_lo: x_lo,
+            a0_hi: 1.0 - g_hi * (1.0 - x_hi),
+            a1_hi: -x_hi,
+            b1_hi: x_hi,
+            gain: 1.0 / (1.0 - g_hi + g_lo),
+            lo: [0.0; 2],
+            hi: [0.0; 2],
+            asis: [0.0; 2],
+        }
+    }
+
+    fn run(&mut self, l: f64, r: f64) -> (f64, f64) {
+        for (ch, x) in [l, r].into_iter().enumerate() {
+            self.lo[ch] = self.a0_lo * x + self.b1_lo * self.lo[ch];
+            self.hi[ch] = self.a0_hi * x + self.a1_hi * self.asis[ch] + self.b1_hi * self.hi[ch];
+            self.asis[ch] = x;
+        }
+        ((self.hi[0] + self.lo[1]) * self.gain, (self.hi[1] + self.lo[0]) * self.gain)
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Shared settings + per-stream processor
 
 /// Settings shared between the UI and every playing stream. Streams notice a change through
 /// the version number at their next chunk.
+#[derive(Clone, Default)]
+struct Shared {
+    eq: EqSettings,
+    correction: Option<Correction>,
+    crossfeed: Crossfeed,
+}
+
 pub struct Eq {
-    settings: Mutex<(EqSettings, Option<Correction>)>,
+    settings: Mutex<Shared>,
     version: AtomicU64,
 }
 
 impl Eq {
     pub fn new() -> Arc<Eq> {
-        Arc::new(Eq { settings: Mutex::new((EqSettings::default(), None)), version: AtomicU64::new(1) })
+        Arc::new(Eq { settings: Mutex::new(Shared::default()), version: AtomicU64::new(1) })
     }
 
     pub fn set(&self, s: &EqSettings) {
         if let Ok(mut g) = self.settings.lock() {
-            g.0 = s.clone();
+            g.eq = s.clone();
         }
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -265,7 +449,14 @@ impl Eq {
     /// The headphone correction to apply (None = off).
     pub fn set_correction(&self, c: Option<&Correction>) {
         if let Ok(mut g) = self.settings.lock() {
-            g.1 = c.cloned();
+            g.correction = c.cloned();
+        }
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn set_crossfeed(&self, c: Crossfeed) {
+        if let Ok(mut g) = self.settings.lock() {
+            g.crossfeed = c;
         }
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -280,6 +471,7 @@ pub struct EqProcessor {
     bands: Vec<Coef>,
     /// Filter memory per band, per channel (transposed direct form II).
     state: Vec<Vec<[f64; 2]>>,
+    crossfeed: Option<(Crossfeed, Bs2b)>,
     active: bool,
 }
 
@@ -293,6 +485,7 @@ impl EqProcessor {
             gain: 1.0,
             bands: Vec::new(),
             state: Vec::new(),
+            crossfeed: None,
             active: false,
         };
         p.sync();
@@ -305,7 +498,13 @@ impl EqProcessor {
             return;
         }
         self.version = v;
-        let Ok((s, correction)) = self.shared.settings.lock().map(|g| g.clone()) else { return };
+        let Ok(Shared { eq: s, correction, crossfeed }) = self.shared.settings.lock().map(|g| g.clone()) else { return };
+        // Crossfeed only means something for stereo.
+        match crossfeed.params().filter(|_| self.channels == 2) {
+            None => self.crossfeed = None,
+            Some(_) if self.crossfeed.as_ref().is_some_and(|(c, _)| *c == crossfeed) => {} // keep its memory
+            Some((cutoff, feed)) => self.crossfeed = Some((crossfeed, Bs2b::new(cutoff, feed, self.rate))),
+        }
         // Correction first (it flattens the headphone), then the graphic EQ for taste.
         let graphic = s.enabled && !s.is_flat();
         let mut gain_db = 0.0;
@@ -318,7 +517,7 @@ impl EqProcessor {
             gain_db += s.pre_gain_db() as f64;
             bands.extend(active_bands(&s, self.rate));
         }
-        self.active = correction.is_some() || graphic;
+        self.active = correction.is_some() || graphic || self.crossfeed.is_some();
         self.gain = 10f64.powf(gain_db / 20.0);
         self.bands = bands;
         // Keep filter memory when only the gains moved, so slider drags don't click.
@@ -334,8 +533,13 @@ impl EqProcessor {
             return;
         }
         for frame in buf.chunks_mut(self.channels) {
+            let mut crossed = None;
+            if let (Some((_, cf)), [l, r]) = (self.crossfeed.as_mut(), &*frame) {
+                let (l, r) = cf.run(*l as f64, *r as f64);
+                crossed = Some([l, r]);
+            }
             for (ch, sample) in frame.iter_mut().enumerate() {
-                let mut x = *sample as f64 * self.gain;
+                let mut x = crossed.map_or(*sample as f64, |c| c[ch]) * self.gain;
                 for (c, st) in self.bands.iter().zip(self.state.iter_mut()) {
                     let z = &mut st[ch];
                     let y = c.b0 * x + z[0];
@@ -350,7 +554,7 @@ impl EqProcessor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn tone(freq: f32, rate: u32, secs: f32) -> Vec<f32> {
@@ -378,7 +582,7 @@ mod tests {
     }
 
     /// AutoEq's oratory1990 profile for the Sennheiser HD 560S, verbatim.
-    const HD560S: &str = "Preamp: -6.6 dB
+    pub(crate) const HD560S: &str = "Preamp: -6.6 dB
 Filter 1: ON LSC Fc 105 Hz Gain 9.0 dB Q 0.70
 Filter 2: ON PK Fc 8983 Hz Gain 4.4 dB Q 2.63
 Filter 3: ON PK Fc 54 Hz Gain -5.4 dB Q 0.48
@@ -391,23 +595,10 @@ Filter 9: ON PK Fc 1937 Hz Gain 0.9 dB Q 3.93
 Filter 10: ON PK Fc 5639 Hz Gain -0.9 dB Q 6.00
 ";
 
-    fn hd560s() -> Correction {
-        let (preamp_db, filters, skipped) = parse_parametric(HD560S).unwrap();
-        assert_eq!(skipped, 0);
-        Correction { name: "Sennheiser HD 560S".into(), preamp_db, filters, ..Default::default() }
-    }
-
-    #[test]
-    fn parses_autoeq_parametric_profiles() {
-        let c = hd560s();
-        assert_eq!(c.preamp_db, -6.6);
-        assert_eq!(c.filters.len(), 10);
-        assert_eq!(c.filters[0], Filter { kind: FilterKind::LowShelf, freq: 105.0, gain_db: 9.0, q: 0.70 });
-        assert_eq!(c.filters[5].kind, FilterKind::HighShelf);
-        // OFF filters and unsupported types are skipped, not fatal
-        let (_, f, skipped) = parse_parametric("Filter 1: OFF PK Fc 100 Hz Gain 3 dB Q 1\nFilter 2: ON LP Fc 20000 Hz\nFilter 3: ON PK Fc 1000 Hz Gain -2 dB Q 1.4").unwrap();
-        assert_eq!((f.len(), skipped), (1, 1));
-        assert!(parse_parametric("just some text").is_err());
+    pub(crate) fn hd560s() -> Correction {
+        let p = crate::eqimport::parse(HD560S).unwrap();
+        assert_eq!(p.skipped, 0);
+        Correction { name: "Sennheiser HD 560S".into(), preamp_db: p.preamp_db, filters: p.filters, ..Default::default() }
     }
 
     #[test]
@@ -482,5 +673,71 @@ Filter 10: ON PK Fc 5639 Hz Gain -0.9 dB Q 6.00
         assert!((run(&s, 1000.0) - 0.0).abs() < 0.5, "boosted band should land back near 0 dB");
         assert!((run(&s, 62.0) + 6.0).abs() < 0.5, "the rest drops by the 6 dB headroom");
     }
-}
 
+    fn stereo(l_amp: f32, r_amp: f32, freq: f32, rate: u32) -> Vec<f32> {
+        (0..rate as usize)
+            .flat_map(|i| {
+                let v = (2.0 * std::f32::consts::PI * freq * i as f32 / rate as f32).sin();
+                [l_amp * v, r_amp * v]
+            })
+            .collect()
+    }
+
+    fn channel_db(buf: &[f32], ch: usize) -> f32 {
+        let tail: Vec<f32> = buf[buf.len() / 2..].iter().skip(ch).step_by(2).copied().collect();
+        10.0 * (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).log10()
+    }
+
+    fn crossfed(c: Crossfeed, buf: &mut [f32]) {
+        let eq = Eq::new();
+        eq.set_crossfeed(c);
+        EqProcessor::new(eq, 44_100, 2).process(buf);
+    }
+
+    #[test]
+    fn crossfeed_feeds_bass_across_but_not_treble() {
+        for (c, feed) in [(Crossfeed::Light, 4.5), (Crossfeed::Medium, 6.0), (Crossfeed::Strong, 9.5)] {
+            // hard-left bass reaches the right ear `feed` dB down
+            let mut buf = stereo(0.5, 0.0, 60.0, 44_100);
+            crossfed(c, &mut buf);
+            let across = channel_db(&buf, 0) - channel_db(&buf, 1);
+            assert!((across - feed).abs() < 0.6, "{c:?}: bass {across:.2} dB across, want {feed}");
+            // treble barely crosses
+            let mut buf = stereo(0.5, 0.0, 10_000.0, 44_100);
+            crossfed(c, &mut buf);
+            assert!(channel_db(&buf, 0) - channel_db(&buf, 1) > 20.0, "{c:?}: treble leaks across");
+            // a centred (mono) bass note keeps its level
+            let mut buf = stereo(0.5, 0.5, 60.0, 44_100);
+            let before = channel_db(&buf, 0);
+            crossfed(c, &mut buf);
+            assert!((channel_db(&buf, 0) - before).abs() < 0.3, "{c:?}: mono bass level changed");
+        }
+        // off, or a mono stream, stays bit-exact
+        let mut buf = stereo(0.5, 0.0, 60.0, 44_100);
+        let orig = buf.clone();
+        crossfed(Crossfeed::Off, &mut buf);
+        assert_eq!(buf, orig);
+        let eq = Eq::new();
+        eq.set_crossfeed(Crossfeed::Strong);
+        let mut mono = tone(440.0, 44_100, 0.1);
+        let orig = mono.clone();
+        EqProcessor::new(eq, 44_100, 1).process(&mut mono);
+        assert_eq!(mono, orig);
+    }
+
+    #[test]
+    fn fits_a_graphic_eq_curve_with_filters() {
+        // AutoEq's own curve for the HD 560S (equalization column) as a GraphicEQ would carry it
+        let c = hd560s();
+        let points: Vec<(f32, f32)> =
+            (0..=120).map(|i| 20.0 * 1000f32.powf(i as f32 / 120.0)).map(|f| (f, correction_db(&c, f, 44_100, true))).collect();
+        let (preamp, filters, worst) = fit_curve(&points).unwrap();
+        assert!(worst < 1.0, "fit is off by up to {worst:.2} dB");
+        let fitted = Correction { preamp_db: preamp, filters, ..Default::default() };
+        for f in [30.0, 100.0, 1000.0, 3000.0, 9000.0, 15000.0] {
+            let (want, got) = (correction_db(&c, f, 44_100, true), correction_db(&fitted, f, 44_100, true));
+            assert!((want - got).abs() < 0.6, "{f} Hz: fitted {got:.2} dB, profile {want:.2} dB");
+        }
+        assert_eq!(fit_curve(&[(1000.0, 3.0)]), None, "one point is not a curve");
+    }
+}

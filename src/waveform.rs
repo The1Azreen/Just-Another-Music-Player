@@ -64,8 +64,9 @@ pub fn compute(path: &Path, cancel: &AtomicBool) -> Option<Vec<f32>> {
     reduce(&blocks, BINS)
 }
 
-/// Cache key: the path plus size and modification time, so an edited file is recomputed.
-fn cache_file(path: &Path) -> Option<std::path::PathBuf> {
+/// Cache key for anything worked out from a file's audio: the path plus size and modification
+/// time, so an edited file is recomputed.
+pub fn file_key(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -73,9 +74,14 @@ fn cache_file(path: &Path) -> Option<std::path::PathBuf> {
         h ^= b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
+    Some(format!("{h:016x}"))
+}
+
+fn cache_file(path: &Path) -> Option<std::path::PathBuf> {
+    let key = file_key(path)?;
     let dir = crate::online::cache_dir().join("waveforms");
     std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join(format!("{h:016x}")))
+    Some(dir.join(key))
 }
 
 /// The cached waveform if there is one, otherwise computes and caches it.

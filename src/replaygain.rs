@@ -21,11 +21,13 @@ pub struct Settings {
     pub untagged_db: f32,
     /// Never boost past the track's stored peak.
     pub prevent_clipping: bool,
+    /// Measure the loudness of files without tags (see `loudness`).
+    pub scan: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { mode: Mode::Track, preamp_db: 0.0, untagged_db: 0.0, prevent_clipping: true }
+        Settings { mode: Mode::Track, preamp_db: 0.0, untagged_db: 0.0, prevent_clipping: true, scan: true }
     }
 }
 

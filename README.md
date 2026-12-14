@@ -53,12 +53,14 @@ Switch skins with the icons along the top of the window. JAMP remembers the last
   spectrum radiating around it.
 - **Mini player**: a small always-on-top strip with cover, title, seek bar and controls.
 - **ReplayGain**: tracks play at a consistent loudness using the gain stored in their tags
-  (track or album mode, with clipping protection). See [ReplayGain](#replaygain).
+  (track or album mode, with clipping protection). Files without tags are measured (EBU R128)
+  in the background. See [ReplayGain](#replaygain).
 - **10-band equalizer** with presets, a live response curve and clipping protection (see
   [Equalizer](#equalizer)).
 - **Headphone correction**: search [AutoEq](https://github.com/jaakkopasanen/AutoEq)'s
   thousands of headphone and IEM profiles, or import your own, to flatten your headphones'
-  sound. See [Headphone correction](#headphone-correction).
+  sound. Also imports EQ presets from Equalizer APO, Peace, Wavelet and EasyEffects, and has
+  **crossfeed** for a more speaker-like stereo image. See [Headphone correction](#headphone-correction).
 - **Shuffle without repeats**: every track plays once before any repeats, a new round never
   starts with the song that just ended, and Previous / Next step back and forth through what
   you've heard.
@@ -272,12 +274,19 @@ and `R128_*` in Opus files) and applies them. Configure it under **Settings › 
 - **Track** (default): every song at the same loudness. **Album**: whole albums are adjusted
   together, so quiet tracks stay quieter than loud ones. **Off**: play files as they are.
 - **Preamp**: raises or lowers all tagged files.
-- **Files without tags**: the gain for files that have no ReplayGain data.
+- **Files without tags**: the gain for files that have no ReplayGain data (and haven't been
+  scanned yet).
 - **Prevent clipping**: uses the stored peak so a boost never pushes the audio past full scale.
+- **Scan files without tags** (on by default): JAMP measures their loudness itself, the way a
+  ReplayGain tagger would (EBU R128 integrated loudness, against ReplayGain 2.0's -18 LUFS
+  reference). The playing track and the next one are scanned in the background as they come
+  up; **Scan the playlist** does them all at once. A track takes well under a second. In
+  Album mode, an album's gain is worked out once all of its tracks (same folder and album tag)
+  are scanned. Results are cached; your files are never modified.
 
-The Settings window shows the gain used for the playing track, and the Modern skin lists it
-next to the format details. JAMP doesn't calculate ReplayGain itself; tools such as foobar2000,
-MusicBrainz Picard or `loudgain` can add the tags to files that lack them.
+The Settings window shows the gain used for the playing track (and its measured loudness, if
+it was scanned), and the Modern skin lists it next to the format details. To store the values
+in the files themselves, use a tagger such as foobar2000, MusicBrainz Picard or `loudgain`.
 
 ### Equalizer
 
@@ -305,15 +314,31 @@ for a neutral target (Harman for most AutoEq results). It sits at the top of the
   **Use** next to a result. The list comes from the
   [AutoEq](https://github.com/jaakkopasanen/AutoEq) project and is cached for a week.
   Where a model has several measurements, oratory1990's is listed first.
-- **Import file…**: load any `ParametricEQ.txt` in the AutoEq / Equalizer APO format
-  (`Preamp: -6.6 dB`, `Filter 1: ON PK Fc 100 Hz Gain 3.0 dB Q 0.70`). Peak, low-shelf and
-  high-shelf filters are supported.
+- **Import file…**: load an EQ made for your headphones somewhere else:
+
+  | Format | Files |
+  |---|---|
+  | AutoEq / Equalizer APO parametric | `ParametricEQ.txt`, `FixedBandEQ.txt`, APO and Peace `config.txt`, REW filter exports |
+  | GraphicEQ | AutoEq `GraphicEQ.txt`, Wavelet, `GraphicEQ:` lines in APO configs |
+  | EasyEffects | output presets (`.json`) |
+  | Frequency response table | `frequency,gain` CSV / TSV, AutoEq's `.csv` (uses its `equalization` column) |
+
+  Peak, low-shelf and high-shelf filters are used as they are. Curves (GraphicEQ and tables)
+  are fitted with a bank of filters on a 1/6-octave grid; JAMP reports how closely the fit
+  follows the curve (typically within 1 dB). Filters JAMP can't apply (low/high-pass, notch,
+  right-channel-only lines) are skipped and counted.
 - Keep as many profiles as you like and switch between them in the dropdown; **Correct my
   headphones** turns correction on or off.
 - **Only on** *(device name)* ties a profile to the current output device, so it switches on
   automatically when you pick those headphones under Settings and off for your speakers.
 - The curve shows the correction in magenta and the total (correction + EQ) in teal. The
   profile's own preamp keeps the corrected sound from clipping.
+- **Crossfeed** (Off / Light / Medium / Strong): on headphones each ear hears only one channel,
+  so hard-panned instruments can sound stuck inside your head. Crossfeed lets each ear hear a
+  little of the other channel's bass, as it would from speakers. It uses the
+  [bs2b](https://bs2b.sourceforge.net/) filters: Light is bs2b's default (700 Hz, 4.5 dB), Medium is
+  the Chu Moy setting (700 Hz, 6 dB), and Strong is the Jan Meier setting (650 Hz, 9.5 dB). It only
+  affects stereo tracks, and it works with or without a correction profile.
 
 ### Discord Rich Presence
 
@@ -392,8 +417,10 @@ src/
   audio.rs      Symphonia / ffmpeg decoding, audio output, visualiser feed, FFT
   meta.rs       tag reading (lofty), embedded and local covers/lyrics
   online.rs     LRCLIB / iTunes / MusicBrainz lookups and the disk cache
-  eq.rs         10-band EQ and headphone correction (biquad filters)
+  eq.rs         10-band EQ, headphone correction, crossfeed, curve fitting
+  eqimport.rs   reading EQ presets (APO, GraphicEQ, EasyEffects, CSV)
   autoeq.rs     AutoEq index search and profile download
+  loudness.rs   EBU R128 loudness scanning for untagged files
   discord.rs    Discord Rich Presence over Discord's local IPC pipe
   lyrics.rs     plain and LRC (time-synced) lyrics parsing
   theme.rs      palette, fonts and system font fallbacks, RTL text, background, glow
@@ -406,6 +433,7 @@ src/
 - Font: PixelMplus12 by itouhiro, under the [M+ FONT LICENSE](assets/fonts/LICENSE-MPLUS.txt).
 - Headphone correction profiles from [AutoEq](https://github.com/jaakkopasanen/AutoEq) by
   Jaakko Pasanen and the measurers it credits (oratory1990, crinacle and others).
+- Crossfeed after [bs2b](https://bs2b.sourceforge.net/) by Boris Mikhaylov.
 - Lyrics from [LRCLIB](https://lrclib.net/); cover art from the iTunes Search API,
   [MusicBrainz](https://musicbrainz.org/) and the [Cover Art Archive](https://coverartarchive.org/).
 - Built with [egui/eframe](https://github.com/emilk/egui),

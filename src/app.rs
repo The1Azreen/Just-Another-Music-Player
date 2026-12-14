@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,6 +71,7 @@ struct Saved {
     hp_profiles: Vec<Correction>,
     hp_selected: Option<(String, String)>,
     hp_enabled: bool,
+    crossfeed: eq::Crossfeed,
     replaygain: replaygain::Settings,
     mini: bool,
     mini_on_top: bool,
@@ -102,6 +103,7 @@ impl Default for Saved {
             hp_profiles: Vec::new(),
             hp_selected: None,
             hp_enabled: true,
+            crossfeed: eq::Crossfeed::Off,
             replaygain: replaygain::Settings::default(),
             mini: false,
             mini_on_top: true,
@@ -165,8 +167,14 @@ pub struct App {
     hp_index: Option<Vec<crate::autoeq::Entry>>,
     hp_busy: Option<String>,
     hp_error: Option<String>,
+    /// What the last import turned into (format, fit, skipped lines).
+    hp_note: Option<String>,
+    crossfeed: eq::Crossfeed,
     hp_tx: Sender<HpMsg>,
     hp_rx: Receiver<HpMsg>,
+    /// Loudness scans for files without ReplayGain tags (None inside: nothing to measure).
+    loudness: crate::loudness::Scanner,
+    scanned: HashMap<PathBuf, Option<Arc<crate::loudness::Loudness>>>,
     /// The current track's lyrics shift (seconds earlier; negative = later).
     lyrics_shift: f64,
     /// Full-screen visualizer on, starting it at launch (--visualizer), last mouse movement.
@@ -355,6 +363,10 @@ impl App {
             hp_index: None,
             hp_busy: None,
             hp_error: None,
+            hp_note: None,
+            crossfeed: saved.crossfeed,
+            loudness: crate::loudness::Scanner::new(),
+            scanned: HashMap::new(),
             hp_tx,
             hp_rx,
             replaygain: saved.replaygain,
@@ -449,6 +461,7 @@ impl App {
         }
         app.player.set_eq(&app.eq);
         app.apply_correction();
+        app.player.set_crossfeed(app.crossfeed);
         app.presence.configure(app.discord, &app.discord_client_id);
 
         let saved_len = saved.playlist.len();
@@ -593,6 +606,7 @@ impl App {
         self.queue.clear();
         // Stop folder scans still running, or the playlist would refill (and maybe start playing).
         self.scan_gen.fetch_add(1, Ordering::Relaxed);
+        self.loudness.clear();
         self.scanning = 0;
         self.scan_found = 0;
         self.scan_missing = 0;
@@ -693,6 +707,7 @@ impl App {
 
         let meta = self.library.get(&path).cloned().filter(|m| m.tagged || m.duration.is_some());
         self.start_waveform(path.clone(), ctx);
+        self.request_scans(idx, ctx);
         self.spawn_extras(path, meta, ctx);
 
         let title = self.meta_of(idx).map(|m| m.display_title()).unwrap_or_default();
@@ -864,6 +879,7 @@ impl App {
     /// Adds (or replaces) a profile and makes it the chosen one.
     fn add_profile(&mut self, c: Correction) {
         self.hp_error = None;
+        self.hp_note = None;
         self.hp_selected = Some((c.name.clone(), c.source.clone()));
         match self.hp_profiles.iter_mut().find(|p| p.name == c.name && p.source == c.source) {
             Some(existing) => {
@@ -877,15 +893,39 @@ impl App {
     }
 
     fn import_profile(&mut self) {
-        let Some(file) = rfd::FileDialog::new().add_filter("Parametric EQ", &["txt"]).pick_file() else { return };
-        let text = std::fs::read_to_string(&file).unwrap_or_default();
-        match eq::parse_parametric(&text) {
-            Ok((preamp_db, filters, _)) => {
-                let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                let name = stem.trim_end_matches(" ParametricEQ").to_string();
-                self.add_profile(Correction { name, source: "imported file".into(), preamp_db, filters, device: None });
+        let Some(file) = rfd::FileDialog::new()
+            .add_filter("EQ presets", &["txt", "json", "csv", "tsv", "cfg"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        let file_name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let text = match std::fs::read(&file) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                self.hp_error = Some(format!("{file_name}: {e}"));
+                return;
             }
-            Err(e) => self.hp_error = Some(format!("{}: {e}", file.file_name().unwrap_or_default().to_string_lossy())),
+        };
+        match crate::eqimport::parse(&text) {
+            Ok(p) => {
+                let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                let name = ["ParametricEQ", "FixedBandEQ", "GraphicEQ"]
+                    .iter()
+                    .fold(stem.clone(), |n, suffix| n.trim_end_matches(suffix).trim_end().to_string());
+                let name = if name.is_empty() { stem } else { name };
+                let mut note = format!("Imported {file_name} ({}): {} filters", p.format, p.filters.len());
+                if let Some(err) = p.fit_error_db {
+                    note += &format!(", matches the curve within {err:.1} dB");
+                }
+                if p.skipped > 0 {
+                    note += &format!(" · {} unsupported line(s) skipped", p.skipped);
+                }
+                self.add_profile(Correction { name, source: "imported file".into(), preamp_db: p.preamp_db, filters: p.filters, device: None });
+                self.hp_note = Some(note);
+            }
+            Err(e) => self.hp_error = Some(format!("{file_name}: {e}")),
         }
     }
 
@@ -944,6 +984,20 @@ impl App {
         };
         ui.label(RichText::new(status).small().color(DIM));
 
+        ui.horizontal(|ui| {
+            ui.label("Crossfeed").on_hover_text(
+                "Blends a little of each channel's bass into the other ear, as speakers would, so hard-panned \
+                 stereo sounds less \"inside your head\". For headphones; stereo tracks only.",
+            );
+            let before = self.crossfeed;
+            for c in eq::Crossfeed::ALL {
+                ui.selectable_value(&mut self.crossfeed, c, c.label()).on_hover_text(c.describe());
+            }
+            if self.crossfeed != before {
+                self.player.set_crossfeed(self.crossfeed);
+            }
+        });
+
         // find one in AutoEq
         ui.horizontal(|ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut self.hp_query).hint_text("Find your headphones or IEMs (e.g. HD 560S)…").desired_width(330.0));
@@ -955,7 +1009,11 @@ impl App {
                     ctx.request_repaint();
                 });
             }
-            if ui.button("Import file…").on_hover_text("An AutoEq / Equalizer APO ParametricEQ.txt").clicked() {
+            if ui
+                .button("Import file…")
+                .on_hover_text("AutoEq ParametricEQ / GraphicEQ, Equalizer APO or Peace config, Wavelet, EasyEffects preset, or a frequency,gain CSV")
+                .clicked()
+            {
                 self.import_profile();
             }
             ui.hyperlink_to("AutoEq", "https://autoeq.app");
@@ -965,6 +1023,9 @@ impl App {
         }
         if let Some(err) = &self.hp_error {
             ui.label(RichText::new(err).small().color(MAGENTA));
+        }
+        if let Some(note) = &self.hp_note {
+            ui.label(RichText::new(note).small().color(TEAL));
         }
         let mut download = None;
         if let Some(index) = &self.hp_index {
@@ -1000,8 +1061,92 @@ impl App {
 
     /// ReplayGain to apply to a playlist entry, in dB.
     fn rg_gain(&self, idx: usize) -> f32 {
-        let info = self.meta_of(idx).map(|m| m.replaygain).unwrap_or_default();
-        replaygain::gain_db(&info, &self.replaygain)
+        let Some(path) = self.playlist.get(idx) else { return 0.0 };
+        replaygain::gain_db(&self.rg_info(path, self.library.get(path)), &self.replaygain)
+    }
+
+    /// A file's ReplayGain values: from its tags, or else from JAMP's own loudness scan.
+    fn rg_info(&self, path: &Path, meta: Option<&TrackMeta>) -> replaygain::Info {
+        let tags = meta.map(|m| m.replaygain).unwrap_or_default();
+        if tags.track_gain.is_some() || tags.album_gain.is_some() || !self.replaygain.scan {
+            return tags;
+        }
+        let Some(Some(scan)) = self.scanned.get(path) else { return tags };
+        let mut info = scan.info();
+        if self.replaygain.mode == RgMode::Album {
+            if let Some((gain, peak)) = self.scanned_album(path, meta) {
+                info.album_gain = Some(gain);
+                info.album_peak = Some(peak);
+            }
+        }
+        info
+    }
+
+    /// The album's gain from its tracks' scans, once every track of it in the playlist (same
+    /// folder and album tag) has been scanned.
+    fn scanned_album(&self, path: &Path, meta: Option<&TrackMeta>) -> Option<(f32, f32)> {
+        let album = meta.map(|m| m.album.as_str()).filter(|a| !a.is_empty())?;
+        let mut scans = Vec::new();
+        for p in self.album_tracks(path, album) {
+            match self.scanned.get(p) {
+                Some(Some(l)) => scans.push(l.as_ref()),
+                Some(None) => {}       // silent / unreadable: doesn't count
+                None => return None,   // not scanned yet
+            }
+        }
+        crate::loudness::album(&scans)
+    }
+
+    fn album_tracks<'a>(&'a self, path: &'a Path, album: &'a str) -> impl Iterator<Item = &'a PathBuf> + 'a {
+        let mut seen = HashSet::new();
+        self.playlist
+            .iter()
+            .filter(move |p| p.parent() == path.parent() && self.library.get(*p).is_some_and(|m| m.album == album))
+            .filter(move |p| seen.insert(*p))
+    }
+
+    /// Would this file be scanned (no tags of its own, not scanned yet)?
+    fn needs_scan(&self, path: &Path) -> bool {
+        !self.scanned.contains_key(path)
+            && !self.library.get(path).is_some_and(|m| m.replaygain.track_gain.is_some() || m.replaygain.album_gain.is_some())
+            && !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cda"))
+    }
+
+    /// Scans the playing track (first), the next one, and in album mode the rest of its album.
+    fn request_scans(&mut self, idx: usize, ctx: &egui::Context) {
+        if !self.replaygain.scan || self.replaygain.mode == RgMode::Off {
+            return;
+        }
+        let Some(path) = self.playlist.get(idx).cloned() else { return };
+        let mut wanted = vec![(path.clone(), true)];
+        if let Some(next) = self.upcoming(false).and_then(|i| self.playlist.get(i)) {
+            wanted.push((next.clone(), false));
+        }
+        if self.replaygain.mode == RgMode::Album {
+            if let Some(album) = self.library.get(&path).map(|m| m.album.clone()).filter(|a| !a.is_empty()) {
+                wanted.extend(self.album_tracks(&path, &album).map(|p| (p.clone(), false)));
+            }
+        }
+        for (p, urgent) in wanted {
+            if self.needs_scan(&p) {
+                self.loudness.request(p, urgent, ctx);
+            }
+        }
+    }
+
+    /// Re-applies ReplayGain after a scan finished. The playing track only changes in its first
+    /// seconds, so the volume doesn't jump in the middle of a song.
+    fn refresh_gains(&mut self) {
+        if let Some(i) = self.current {
+            if self.player.position() < 5.0 {
+                let g = self.rg_gain(i);
+                self.player.set_gain(g);
+            }
+        }
+        if let Some(i) = self.preloaded {
+            let g = self.rg_gain(i);
+            self.player.set_preload_gain(g);
+        }
     }
 
     /// Rearranges the playlist (`order[new] = old`) and re-maps every stored position.
@@ -1252,7 +1397,7 @@ impl App {
     fn pump(&mut self, ctx: &egui::Context) {
         while let Ok((path, m)) = self.meta_rx.try_recv() {
             // Tags for a playing / queued track arrived after it started: fix its loudness.
-            let gain = replaygain::gain_db(&m.replaygain, &self.replaygain);
+            let gain = replaygain::gain_db(&self.rg_info(&path, Some(&m)), &self.replaygain);
             if self.current.and_then(|i| self.playlist.get(i)) == Some(&path) {
                 self.player.set_gain(gain);
             }
@@ -1265,6 +1410,14 @@ impl App {
             }
             self.library.insert(path, m);
             self.filter_dirty = true;
+        }
+        let mut scans_arrived = false;
+        while let Ok((path, result)) = self.loudness.rx.try_recv() {
+            self.scanned.insert(path, result);
+            scans_arrived = true;
+        }
+        if scans_arrived {
+            self.refresh_gains();
         }
         while let Ok(ex) = self.extras_rx.try_recv() {
             if self.current.and_then(|i| self.playlist.get(i)) != Some(&ex.path) {
@@ -2205,21 +2358,54 @@ impl App {
                     ui.add(egui::Slider::new(&mut rg.preamp_db, -15.0..=15.0).step_by(0.5).suffix(" dB").text("Preamp"));
                     ui.add(egui::Slider::new(&mut rg.untagged_db, -15.0..=15.0).step_by(0.5).suffix(" dB").text("Files without tags"));
                     ui.checkbox(&mut rg.prevent_clipping, "Prevent clipping (uses the stored peak)");
+                    ui.checkbox(&mut rg.scan, "Scan files without tags")
+                        .on_hover_text("Measures their loudness (EBU R128) in the background, as a ReplayGain tagger would. Results are cached; your files aren't changed.");
                 });
-                let now = match self.current.and_then(|i| self.meta_of(i)) {
-                    Some(m) if self.replaygain.mode == RgMode::Off => format!("Off · this track has {}", rg_summary(&m.replaygain)),
-                    Some(m) => format!(
-                        "This track: {:+.1} dB ({})",
-                        replaygain::gain_db(&m.replaygain, &self.replaygain),
-                        rg_summary(&m.replaygain)
-                    ),
+                let now = match self.current.and_then(|i| self.playlist.get(i).map(|p| (p, self.library.get(p)))) {
+                    Some((path, meta)) => {
+                        let info = self.rg_info(path, meta);
+                        let tagged = meta.is_some_and(|m| m.replaygain.track_gain.is_some() || m.replaygain.album_gain.is_some());
+                        let from = match self.scanned.get(path) {
+                            _ if tagged => String::new(),
+                            Some(Some(l)) if self.replaygain.scan => format!(" · scanned: {:.1} LUFS", l.lufs),
+                            None if self.replaygain.scan && self.replaygain.mode != RgMode::Off => " · scanning…".into(),
+                            _ => String::new(),
+                        };
+                        if self.replaygain.mode == RgMode::Off {
+                            format!("Off · this track has {}", rg_summary(&info))
+                        } else {
+                            format!("This track: {:+.1} dB ({}){from}", replaygain::gain_db(&info, &self.replaygain), rg_summary(&info))
+                        }
+                    }
                     None => "Nothing playing".into(),
                 };
                 ui.label(RichText::new(now).small().color(DIM));
+                if self.replaygain.scan && self.replaygain.mode != RgMode::Off {
+                    ui.horizontal(|ui| {
+                        let left = self.loudness.pending();
+                        if left > 0 {
+                            ui.label(RichText::new(format!("Scanning… {left} left")).small().color(TEAL));
+                            if ui.small_button("Stop").clicked() {
+                                self.loudness.clear();
+                            }
+                        } else {
+                            let todo: Vec<PathBuf> = self.playlist.iter().filter(|p| self.needs_scan(p)).cloned().collect::<HashSet<_>>().into_iter().collect();
+                            let label = if todo.is_empty() { "Every track has ReplayGain".to_string() } else { format!("Scan the playlist ({} without tags)", todo.len()) };
+                            if ui.add_enabled(!todo.is_empty(), egui::Button::new(label).small()).clicked() {
+                                let mut todo = todo;
+                                todo.sort(); // folder by folder, so albums finish together
+                                for p in todo {
+                                    self.loudness.request(p, false, ui.ctx());
+                                }
+                            }
+                        }
+                    });
+                }
                 if self.replaygain != before {
                     if let Some(i) = self.current {
                         let g = self.rg_gain(i);
                         self.player.set_gain(g);
+                        self.request_scans(i, ui.ctx());
                     }
                     self.replan();
                 }
@@ -2896,6 +3082,7 @@ impl eframe::App for App {
             hp_profiles: self.hp_profiles.clone(),
             hp_selected: self.hp_selected.clone(),
             hp_enabled: self.hp_enabled,
+            crossfeed: self.crossfeed,
             replaygain: self.replaygain.clone(),
             mini: self.mini,
             mini_on_top: self.mini_on_top,

@@ -6,6 +6,8 @@ mod autoeq;
 mod cdda;
 mod discord;
 mod eq;
+mod eqimport;
+mod loudness;
 mod lyrics;
 #[cfg(windows)]
 mod media;

@@ -729,6 +729,10 @@ impl Player {
         self.eq.set_correction(correction);
     }
 
+    pub fn set_crossfeed(&self, c: crate::eq::Crossfeed) {
+        self.eq.set_crossfeed(c);
+    }
+
     /// Applies to the playing track within one chunk, and to every track after it.
     pub fn set_eq(&self, settings: &EqSettings) {
         self.eq.set(settings);

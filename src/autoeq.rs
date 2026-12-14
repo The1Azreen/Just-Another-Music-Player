@@ -4,7 +4,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use crate::eq::{self, Correction};
+use crate::eq::Correction;
 
 const RESULTS: &str = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results";
 const INDEX_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -99,8 +99,8 @@ pub fn fetch_profile(entry: &Entry) -> Result<Correction, String> {
     let folder = entry.path.rsplit('/').next().unwrap_or("");
     let url = format!("{RESULTS}/{}/{folder}%20ParametricEQ.txt", entry.path);
     let bytes = crate::online::download(&url)?;
-    let (preamp_db, filters, _) = eq::parse_parametric(&String::from_utf8_lossy(&bytes))?;
-    Ok(Correction { name: entry.name.clone(), source: entry.source.clone(), preamp_db, filters, device: None })
+    let p = crate::eqimport::parse(&String::from_utf8_lossy(&bytes))?;
+    Ok(Correction { name: entry.name.clone(), source: entry.source.clone(), preamp_db: p.preamp_db, filters: p.filters, device: None })
 }
 
 #[cfg(test)]
